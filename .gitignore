@@ -1,0 +1,10 @@
+/target
+**/target
+**/node_modules
+**/dist
+*.db
+*.db-shm
+*.db-wal
+*.zip
+/release-stage
+apps/cheetah-desktop/src-tauri/gen/

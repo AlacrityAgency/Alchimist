@@ -1,0 +1,510 @@
+use cheetah_core::{
+    decrypt_secret, encrypt_secret, Account, ActiveOrder, BrokerEndpointConfig, BrokerKind,
+    CryptoError, OrderResult, ProfileConfig, ScheduleConfig,
+};
+use chrono::{DateTime, Utc};
+use directories::BaseDirs;
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("Serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("Crypto error: {0}")]
+    Crypto(#[from] CryptoError),
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Lock poisoned")]
+    Lock,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupBundle {
+    pub version: u32,
+    pub exported_at: DateTime<Utc>,
+    pub accounts: Vec<Account>,
+    pub broker_configs: Vec<BrokerEndpointConfig>,
+}
+
+#[derive(Clone)]
+pub struct Storage {
+    conn: Arc<Mutex<Connection>>,
+    key_seed: String,
+}
+
+impl Storage {
+    pub fn default_db_path() -> PathBuf {
+        if let Some(dirs) = BaseDirs::new() {
+            dirs.data_local_dir().join("CheetahRust").join("data.db")
+        } else {
+            PathBuf::from("cheetah-rust-data.db")
+        }
+    }
+
+    pub fn open_default() -> Result<Self, StorageError> {
+        let path = Self::default_db_path();
+        Self::open_path(&path)
+    }
+
+    pub fn open_path(path: &Path) -> Result<Self, StorageError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        let seed = Self::machine_key_seed();
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            key_seed: seed,
+        };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        let conn = Connection::open_in_memory()?;
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            key_seed: "in-memory-test-seed".to_string(),
+        };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    fn machine_key_seed() -> String {
+        let user = std::env::var("USERNAME")
+            .or_else(|_| std::env::var("USER"))
+            .unwrap_or_else(|_| "default-user".into());
+        let comp = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".into());
+        format!("{comp}:{user}:CheetahRust")
+    }
+
+    fn init_schema(&self) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS accounts (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL,
+                broker_json TEXT NOT NULL,
+                username TEXT NOT NULL,
+                password_enc TEXT NOT NULL,
+                bourse_code TEXT,
+                buying_power INTEGER NOT NULL DEFAULT 0,
+                is_logged_in INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS broker_configs (
+                broker_id TEXT PRIMARY KEY,
+                config_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS order_logs (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                timestamp TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS active_orders (
+                order_id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            "#,
+        )?;
+        Ok(())
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<Account>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, title, category, broker_json, username, password_enc, bourse_code, buying_power, is_logged_in, enabled, created_at
+             FROM accounts ORDER BY category, title",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let broker_json: String = row.get(3)?;
+            let password_enc: String = row.get(5)?;
+            let created_str: String = row.get(10)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                broker_json,
+                row.get::<_, String>(4)?,
+                password_enc,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)? != 0,
+                row.get::<_, i64>(9)? != 0,
+                created_str,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for item in rows {
+            let (
+                id,
+                title,
+                category,
+                broker_json,
+                username,
+                password_enc,
+                bourse_code,
+                buying_power,
+                is_logged_in,
+                enabled,
+                created_str,
+            ) = item?;
+            let broker: BrokerKind = serde_json::from_str(&broker_json)?;
+            let password = decrypt_secret(&self.key_seed, &password_enc).unwrap_or_default();
+            let created_at = DateTime::parse_from_rfc3339(&created_str)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            out.push(Account {
+                id,
+                title,
+                category,
+                broker,
+                username,
+                password,
+                bourse_code,
+                buying_power,
+                is_logged_in,
+                enabled,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_account(&self, account: &Account) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let broker_json = serde_json::to_string(&account.broker)?;
+        let password_enc = encrypt_secret(&self.key_seed, &account.password)?;
+        conn.execute(
+            r#"
+            INSERT INTO accounts (id, title, category, broker_json, username, password_enc, bourse_code, buying_power, is_logged_in, enabled, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                category = excluded.category,
+                broker_json = excluded.broker_json,
+                username = excluded.username,
+                password_enc = excluded.password_enc,
+                bourse_code = excluded.bourse_code,
+                buying_power = excluded.buying_power,
+                is_logged_in = excluded.is_logged_in,
+                enabled = excluded.enabled
+            "#,
+            params![
+                account.id,
+                account.title,
+                account.category,
+                broker_json,
+                account.username,
+                password_enc,
+                account.bourse_code,
+                account.buying_power,
+                if account.is_logged_in { 1 } else { 0 },
+                if account.enabled { 1 } else { 0 },
+                account.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_account(&self, account_id: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        conn.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+        Ok(())
+    }
+
+    pub fn append_order_log(&self, log: &OrderResult) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let payload_json = serde_json::to_string(log)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO order_logs (id, account_id, payload_json, timestamp) VALUES (?1, ?2, ?3, ?4)",
+            params![log.id, log.account_id, payload_json, log.timestamp.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_order_logs(&self, limit: usize) -> Result<Vec<OrderResult>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM order_logs ORDER BY timestamp DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let json_str = r?;
+            if let Ok(item) = serde_json::from_str::<OrderResult>(&json_str) {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn clear_order_logs(&self) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        conn.execute("DELETE FROM order_logs", [])?;
+        Ok(())
+    }
+
+    pub fn list_profiles(&self) -> Result<Vec<ProfileConfig>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let mut stmt = conn.prepare("SELECT payload_json FROM profiles ORDER BY id")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(p) = serde_json::from_str::<ProfileConfig>(&r?) {
+                out.push(p);
+            }
+        }
+        if out.is_empty() {
+            out.push(ProfileConfig {
+                id: "profile-1".into(),
+                name: "پروفایل ۱".into(),
+                schedule: ScheduleConfig::default(),
+                default_order: None,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_profile(&self, profile: &ProfileConfig) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let json_str = serde_json::to_string(profile)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO profiles (id, name, payload_json) VALUES (?1, ?2, ?3)",
+            params![profile.id, profile.name, json_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_profile(&self, profile_id: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        conn.execute("DELETE FROM profiles WHERE id = ?1", params![profile_id])?;
+        Ok(())
+    }
+
+    pub fn get_broker_configs(&self) -> Result<Vec<BrokerEndpointConfig>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let mut stmt = conn.prepare("SELECT config_json FROM broker_configs")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut saved = std::collections::HashMap::new();
+        for r in rows {
+            if let Ok(cfg) = serde_json::from_str::<BrokerEndpointConfig>(&r?) {
+                saved.insert(cfg.broker, cfg);
+            }
+        }
+        let mut result = Vec::with_capacity(BrokerKind::ALL.len());
+        for kind in BrokerKind::ALL {
+            result.push(
+                saved
+                    .remove(&kind)
+                    .unwrap_or_else(|| BrokerEndpointConfig::default_for(kind)),
+            );
+        }
+        Ok(result)
+    }
+
+    pub fn save_broker_config(&self, cfg: &BrokerEndpointConfig) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let json_str = serde_json::to_string(cfg)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO broker_configs (broker_id, config_json) VALUES (?1, ?2)",
+            params![cfg.broker.id(), json_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let mut stmt = conn.prepare("SELECT value FROM app_settings WHERE key = ?1")?;
+        let mut rows = stmt.query_map(params![key], |r| r.get::<_, String>(0))?;
+        if let Some(row) = rows.next() {
+            return Ok(Some(row?));
+        }
+        Ok(None)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_active_orders(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<Vec<ActiveOrder>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let mut out = Vec::new();
+        if let Some(acc_id) = account_id {
+            let mut stmt = conn.prepare(
+                "SELECT payload_json FROM active_orders WHERE account_id = ?1 ORDER BY updated_at DESC",
+            )?;
+            let rows = stmt.query_map(params![acc_id], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                if let Ok(item) = serde_json::from_str::<ActiveOrder>(&r?) {
+                    out.push(item);
+                }
+            }
+        } else {
+            let mut stmt =
+                conn.prepare("SELECT payload_json FROM active_orders ORDER BY updated_at DESC")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                if let Ok(item) = serde_json::from_str::<ActiveOrder>(&r?) {
+                    out.push(item);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_active_order(&self, order: &ActiveOrder) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let json_str = serde_json::to_string(order)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO active_orders (order_id, account_id, payload_json, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            params![order.order_id, order.account_id, json_str, order.updated_at.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_active_order(&self, order_id: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        conn.execute("DELETE FROM active_orders WHERE order_id = ?1", params![order_id])?;
+        Ok(())
+    }
+
+    pub fn export_backup_json(&self) -> Result<String, StorageError> {
+        let accounts = self.list_accounts()?;
+        let broker_configs = self.get_broker_configs()?;
+        let bundle = BackupBundle {
+            version: 1,
+            exported_at: Utc::now(),
+            accounts,
+            broker_configs,
+        };
+        Ok(serde_json::to_string_pretty(&bundle)?)
+    }
+
+    pub fn import_backup_json(&self, json: &str) -> Result<usize, StorageError> {
+        let bundle: BackupBundle = serde_json::from_str(json)?;
+        for cfg in &bundle.broker_configs {
+            self.save_broker_config(cfg)?;
+        }
+        for acc in &bundle.accounts {
+            self.upsert_account(acc)?;
+        }
+        Ok(bundle.accounts.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cheetah_core::OrderSide;
+
+    #[test]
+    fn test_storage_account_and_backup_roundtrip() {
+        let store = Storage::open_in_memory().unwrap();
+        let mut acc = Account::new(
+            "حساب اصلی".into(),
+            "سهام".into(),
+            BrokerKind::MofidEasyTrader,
+            "09120000000".into(),
+            "SecretPass!1".into(),
+        );
+        acc.buying_power = 50_000_000;
+        store.upsert_account(&acc).unwrap();
+
+        let list = store.list_accounts().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].password, "SecretPass!1");
+        assert_eq!(list[0].buying_power, 50_000_000);
+
+        let backup = store.export_backup_json().unwrap();
+
+        let store2 = Storage::open_in_memory().unwrap();
+        let imported = store2.import_backup_json(&backup).unwrap();
+        assert_eq!(imported, 1);
+        assert_eq!(store2.list_accounts().unwrap()[0].username, "09120000000");
+
+        let log = OrderResult {
+            id: "log-1".into(),
+            account_id: acc.id.clone(),
+            account_title: acc.title.clone(),
+            broker: acc.broker,
+            symbol_isin: "IRO1FOLD0001".into(),
+            side: OrderSide::Buy,
+            price: 10000,
+            quantity: 500,
+            success: true,
+            broker_order_id: Some("DRY-1".into()),
+            message: "ok".into(),
+            latency_ms: 12,
+            dry_run: true,
+            timestamp: Utc::now(),
+        };
+        store.append_order_log(&log).unwrap();
+        assert_eq!(store.list_order_logs(10).unwrap().len(), 1);
+
+        // Settings & active orders roundtrip
+        store.set_setting("ntp_server", "ir.pool.ntp.org").unwrap();
+        assert_eq!(
+            store.get_setting("ntp_server").unwrap().as_deref(),
+            Some("ir.pool.ntp.org")
+        );
+
+        let ao = ActiveOrder {
+            order_id: "ORD-1".into(),
+            account_id: acc.id.clone(),
+            account_title: acc.title.clone(),
+            broker: acc.broker,
+            symbol_isin: "IRO1FOLD0001".into(),
+            symbol_name: "فولاد".into(),
+            side: OrderSide::Buy,
+            price: 4410,
+            quantity: 1000,
+            filled_quantity: 0,
+            order_book_row: Some(1),
+            queue_position: Some(5),
+            queue_total: Some(180),
+            status: cheetah_core::ActiveOrderStatus::Open,
+            dry_run: true,
+            updated_at: Utc::now(),
+        };
+        store.upsert_active_order(&ao).unwrap();
+        assert_eq!(store.list_active_orders(Some(&acc.id)).unwrap().len(), 1);
+        store.delete_active_order("ORD-1").unwrap();
+        assert!(store.list_active_orders(None).unwrap().is_empty());
+    }
+}
