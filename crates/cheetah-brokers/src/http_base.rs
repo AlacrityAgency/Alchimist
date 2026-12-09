@@ -426,6 +426,16 @@ impl BrokerAdapter for HttpBrokerAdapter {
         manual_captcha: Option<&str>,
     ) -> Result<SessionState, BrokerError> {
         let cfg = self.config();
+        let has_manual_session = !cfg.dry_run
+            && (cfg.custom_auth_header.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || cfg.cookie_header.as_deref().is_some_and(|s| !s.trim().is_empty()));
+
+        if !has_manual_session && (account.username.trim().is_empty() || account.password.trim().is_empty()) {
+            return Err(BrokerError::AuthFailed(
+                "نام کاربری و کلمه عبور هر دو الزامی هستند".into(),
+            ));
+        }
+
         if cfg.dry_run {
             let bp = if account.buying_power > 0 {
                 account.buying_power
@@ -779,5 +789,19 @@ mod tests {
 
         let bp_json = json!({ "data": { "RealPower": 125_000_000 } });
         assert_eq!(parse_buying_power_value(&bp_json), Some(125_000_000));
+    }
+
+    #[tokio::test]
+    async fn test_empty_password_rejected_even_in_dry_run() {
+        let adapter = HttpBrokerAdapter::new(BrokerEndpointConfig::default_for(BrokerKind::MofidEasyTrader));
+        let empty_pass = Account::new(
+            "تست".into(),
+            "عادی".into(),
+            BrokerKind::MofidEasyTrader,
+            "09120000000".into(),
+            "".into(),
+        );
+        let res = adapter.login(&empty_pass, None).await;
+        assert!(res.is_err());
     }
 }

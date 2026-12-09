@@ -1,8 +1,8 @@
 use cheetah_brokers::{active_order_from_result, BrokerError, BrokerRegistry, SessionState};
 use cheetah_core::{
     Account, ActiveOrder, ActiveOrderStatus, BrokerEndpointConfig, BrokerKind, BrokerMetadata,
-    CommissionBreakdown, CommissionEngine, LatencyResult, OrderRequest, OrderResult, OrderSide,
-    ProfileConfig, ScheduleConfig, StaggerScope, SymbolInfo,
+    CommissionBreakdown, CommissionEngine, LatencyResult, MarketDataStatus, OrderRequest,
+    OrderResult, OrderSide, ProfileConfig, ScheduleConfig, StaggerScope, SymbolInfo,
 };
 use cheetah_marketdata::TsetmcClient;
 use cheetah_scheduler::{NtpClient, NtpSyncResult, ScheduleEvent, SchedulerEngine};
@@ -282,6 +282,37 @@ async fn search_symbols(
 }
 
 #[tauri::command]
+async fn get_market_status(state: State<'_, AppState>) -> Result<MarketDataStatus, String> {
+    Ok(state.marketdata.status().await)
+}
+
+#[tauri::command]
+async fn refresh_market_data(
+    state: State<'_, AppState>,
+) -> Result<(Vec<SymbolInfo>, MarketDataStatus), String> {
+    let syms = state.marketdata.get_symbols(true).await;
+    let status = state.marketdata.status().await;
+    Ok((syms, status))
+}
+
+#[tauri::command]
+fn set_global_dry_run(state: State<'_, AppState>, dry_run: bool) -> Result<(), String> {
+    let mut configs = state
+        .storage
+        .get_broker_configs()
+        .map_err(|e| e.to_string())?;
+    for cfg in &mut configs {
+        cfg.dry_run = dry_run;
+        state
+            .storage
+            .save_broker_config(cfg)
+            .map_err(|e| e.to_string())?;
+        state.registry.update_config(cfg.clone());
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn fire_orders_once(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -438,28 +469,32 @@ fn list_active_orders(
 async fn open_broker_login_window(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-    account_id: String,
+    broker: BrokerKind,
+    account_id: Option<String>,
 ) -> Result<(), String> {
-    let all = state.storage.list_accounts().map_err(|e| e.to_string())?;
-    let acc = all
-        .into_iter()
-        .find(|a| a.id == account_id)
-        .ok_or_else(|| "حساب مورد نظر یافت نشد".to_string())?;
+    let mut target_broker = broker;
+    if let Some(ref aid) = account_id {
+        if let Ok(all) = state.storage.list_accounts() {
+            if let Some(acc) = all.into_iter().find(|a| &a.id == aid) {
+                target_broker = acc.broker;
+            }
+        }
+    }
     let base_url = state
         .registry
-        .get(acc.broker)
+        .get(target_broker)
         .map(|a| a.config().base_url)
-        .unwrap_or_else(|| acc.broker.default_base_url().to_string());
+        .unwrap_or_else(|| target_broker.default_base_url().to_string());
     let parsed_url: tauri::Url = base_url
         .parse()
         .map_err(|e| format!("آدرس کارگزاری نامعتبر است: {e}"))?;
-    let label = format!("broker-login-{}", acc.id);
+    let label = format!("broker_login_{}", target_broker.id());
     if let Some(existing) = app.get_webview_window(&label) {
         let _ = existing.show();
         let _ = existing.set_focus();
         return Ok(());
     }
-    let title = format!("ورود به کارگزاری — {}", acc.broker.display_name_fa());
+    let title = format!("ورود به کارگزاری — {}", target_broker.display_name_fa());
     WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(parsed_url))
         .title(title)
         .inner_size(1080.0, 740.0)
@@ -473,18 +508,34 @@ async fn open_broker_login_window(
 async fn capture_broker_session(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-    account_id: String,
+    broker: BrokerKind,
+    account_id: Option<String>,
+    username: Option<String>,
 ) -> Result<LoginAttemptResult, String> {
     let all = state.storage.list_accounts().map_err(|e| e.to_string())?;
-    let mut acc = all
-        .into_iter()
-        .find(|a| a.id == account_id)
-        .ok_or_else(|| "حساب مورد نظر یافت نشد".to_string())?;
+    let mut acc = if let Some(ref aid) = account_id {
+        all.into_iter().find(|a| &a.id == aid)
+    } else {
+        all.into_iter().find(|a| a.broker == broker)
+    }
+    .unwrap_or_else(|| {
+        let uname = username
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "کاربر مرورگر".into());
+        Account::new(
+            format!("{} - {}", broker.platform_group(), uname),
+            "پیش‌فرض".into(),
+            broker,
+            uname,
+            String::new(),
+        )
+    });
 
-    let label = format!("broker-login-{}", acc.id);
+    let label = format!("broker_login_{}", acc.broker.id());
     let win = app
         .get_webview_window(&label)
-        .ok_or_else(|| "پنجره ورود کارگزاری باز نیست؛ ابتدا روی «ورود با مرورگر» کلیک کنید".to_string())?;
+        .ok_or_else(|| "پنجره ورود کارگزاری باز نیست؛ ابتدا روی «ورود واقعی (مرورگر)» کلیک کنید".to_string())?;
 
     let current_url = win.url().map_err(|e| e.to_string())?;
     let host_filter = current_url.host_str().unwrap_or("").to_string();
@@ -867,6 +918,9 @@ pub fn run() {
             set_ntp_server,
             sync_ntp,
             search_symbols,
+            get_market_status,
+            refresh_market_data,
+            set_global_dry_run,
             fire_orders_once,
             start_schedule,
             stop_schedule,

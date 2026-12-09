@@ -94,6 +94,14 @@ interface SymbolInfo {
   state: string;
 }
 
+interface MarketDataStatus {
+  source: string;
+  total_symbols: number;
+  is_live: boolean;
+  updated_at: string;
+  error?: string | null;
+}
+
 interface CommissionBreakdown {
   gross_value: number;
   total_commission: number;
@@ -380,8 +388,11 @@ export default function App() {
   const [newAccTitle, setNewAccTitle] = useState("");
   const [newAccCat, setNewAccCat] = useState("پیش‌فرض");
   const [newAccBp, setNewAccBp] = useState(100_000_000);
-  const [browserLoginAccount, setBrowserLoginAccount] = useState<{
-    id: string;
+  const [marketStatus, setMarketStatus] = useState<MarketDataStatus | null>(null);
+  const [refreshingMarket, setRefreshingMarket] = useState(false);
+  const [browserLoginTarget, setBrowserLoginTarget] = useState<{
+    broker: string;
+    accountId: string | null;
     title: string;
   } | null>(null);
 
@@ -442,12 +453,13 @@ export default function App() {
 
   const loadAll = async () => {
     try {
-      const [b, a, cfgs, logs, syms, profs, savedNtp, actOrders] = await Promise.all([
+      const [b, a, cfgs, logs, syms, mStatus, profs, savedNtp, actOrders] = await Promise.all([
         invoke<BrokerMetadata[]>("list_brokers"),
         invoke<Account[]>("list_accounts"),
         invoke<BrokerEndpointConfig[]>("get_broker_configs"),
         invoke<OrderResult[]>("list_order_logs", { limit: 150 }),
         invoke<SymbolInfo[]>("search_symbols", { query: "" }),
+        invoke<MarketDataStatus>("get_market_status"),
         invoke<ProfileConfig[]>("list_profiles"),
         invoke<string>("get_ntp_server"),
         invoke<ActiveOrder[]>("list_active_orders", { accountId: null }),
@@ -463,6 +475,7 @@ export default function App() {
       setOrderLogs(logs);
       setActiveOrders(actOrders);
       setSymbols(syms);
+      setMarketStatus(mStatus);
       if (syms.length > 0 && !selectedSymbol) {
         setSelectedSymbol(syms[0]);
         setSymbolIsin(syms[0].isin);
@@ -624,8 +637,8 @@ export default function App() {
   ) => {
     let targetIds = ids;
     if (targetIds.length === 0) {
-      if (!barUsername.trim()) {
-        notify("ابتدا کارگزاری و نام کاربری را وارد و ذخیره کنید");
+      if (!barUsername.trim() || !barPassword.trim()) {
+        notify("لطفاً هم نام کاربری و هم کلمه عبور را وارد کنید");
         return;
       }
       await handleSaveBarAccount();
@@ -649,9 +662,14 @@ export default function App() {
       });
     }
     const okCount = res.filter((r) => r.success).length;
+    const firstFail = res.find((r) => !r.success);
     const refreshed = await invoke<Account[]>("list_accounts");
     setAccounts(refreshed);
-    notify(`ورود هم‌زمان: ${okCount} از ${res.length} حساب متصل شد`);
+    if (okCount === 0 && firstFail) {
+      notify(`خطا در ورود: ${firstFail.message}`);
+    } else {
+      notify(`ورود: ${okCount} از ${res.length} حساب متصل شد`);
+    }
   };
 
   const handleLogoutActive = async () => {
@@ -663,38 +681,68 @@ export default function App() {
   };
 
   const handleOpenBrowserLogin = async (targetAccount?: Account | null) => {
-    let acc = targetAccount ?? activeAccount;
-    if (!acc) {
-      if (!barUsername.trim()) {
-        notify("ابتدا کارگزاری و نام کاربری را وارد کنید");
-        return;
-      }
-      await handleSaveBarAccount();
-      const refreshed = await invoke<Account[]>("list_accounts");
-      acc = refreshed[refreshed.length - 1] ?? null;
-    }
-    if (!acc) return;
+    const broker = targetAccount?.broker ?? barBroker;
+    const accountId =
+      targetAccount?.id ?? (activeAccount?.broker === barBroker ? activeAccount.id : null);
+    const title = brokerMap[broker]?.display_name_fa ?? broker;
     try {
-      await invoke("open_broker_login_window", { accountId: acc.id });
-      setBrowserLoginAccount({ id: acc.id, title: acc.title });
-      notify(`پنجره ورود ${brokerMap[acc.broker]?.display_name_fa ?? acc.broker} باز شد`);
+      await invoke("open_broker_login_window", { broker, accountId });
+      setBrowserLoginTarget({ broker, accountId, title });
+      notify(`مرورگر ورود ${title} باز شد`);
     } catch (e) {
-      notify(String(e));
+      notify(`خطا در باز کردن مرورگر: ${String(e)}`);
     }
   };
 
   const handleCaptureBrowserSession = async () => {
-    if (!browserLoginAccount) return;
+    if (!browserLoginTarget) return;
     try {
       const res = await invoke<LoginAttemptResult>("capture_broker_session", {
-        accountId: browserLoginAccount.id,
+        broker: browserLoginTarget.broker,
+        accountId: browserLoginTarget.accountId,
+        username: barUsername.trim() || null,
       });
-      setBrowserLoginAccount(null);
+      setBrowserLoginTarget(null);
       setDryRun(false);
       await loadAll();
       notify(`${res.message} — حالت ارسال واقعی (Live) فعال شد`);
     } catch (e) {
       notify(String(e));
+    }
+  };
+
+  const handleToggleGlobalDryRun = async () => {
+    const next = !dryRun;
+    setDryRun(next);
+    try {
+      await invoke("set_global_dry_run", { dryRun: next });
+      const cfgs = await invoke<BrokerEndpointConfig[]>("get_broker_configs");
+      setBrokerConfigs(cfgs);
+      notify(
+        next
+          ? "حالت شبیه‌ساز (Dry-Run) برای همه کارگزاری‌ها فعال شد"
+          : "حالت ارسال واقعی (Live) برای همه کارگزاری‌ها فعال شد"
+      );
+    } catch (e) {
+      notify(String(e));
+    }
+  };
+
+  const handleRefreshMarketData = async () => {
+    setRefreshingMarket(true);
+    try {
+      const [syms, st] = await invoke<[SymbolInfo[], MarketDataStatus]>("refresh_market_data");
+      setSymbols(syms);
+      setMarketStatus(st);
+      if (st.is_live) {
+        notify(`${st.total_symbols.toLocaleString("fa-IR")} نماد و قیمت آنلاین دریافت شد`);
+      } else {
+        notify(st.error || "عدم دسترسی به TSETMC (در صورت روشن بودن VPN آن را خاموش کنید)");
+      }
+    } catch (e) {
+      notify(String(e));
+    } finally {
+      setRefreshingMarket(false);
     }
   };
 
@@ -1085,7 +1133,16 @@ export default function App() {
             <Button
               variant="primary"
               size="sm"
-              onClick={() => handleLoginAccounts(activeAccount ? [activeAccount.id] : [])}
+              onClick={() =>
+                handleLoginAccounts(
+                  activeAccount &&
+                    activeAccount.broker === barBroker &&
+                    activeAccount.username === barUsername.trim() &&
+                    barPassword.trim()
+                    ? [activeAccount.id]
+                    : []
+                )
+              }
             >
               <LogIn size={13} />
               ورود
@@ -1093,7 +1150,7 @@ export default function App() {
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => handleOpenBrowserLogin(activeAccount)}
+              onClick={() => handleOpenBrowserLogin(null)}
               title="باز کردن سایت رسمی کارگزاری برای ورود واقعی (OTP/کپچا) و دریافت خودکار نشست"
             >
               <Globe size={13} className="text-[var(--accent-fg)]" />
@@ -1106,10 +1163,10 @@ export default function App() {
           </div>
         </div>
 
-        {browserLoginAccount && (
+        {browserLoginTarget && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs">
             <span className="font-medium text-[var(--accent-fg)]">
-              پنجره مرورگر کارگزاری برای «{browserLoginAccount.title}» باز است — پس از تکمیل ورود (و وارد کردن کپچا/کد پیامکی)، دکمه زیر را بزنید:
+              پنجره مرورگر کارگزاری برای «{browserLoginTarget.title}» باز است — پس از تکمیل ورود (و وارد کردن کپچا/کد پیامکی)، دکمه زیر را بزنید:
             </span>
             <div className="flex items-center gap-1.5">
               <Button variant="primary" size="sm" onClick={handleCaptureBrowserSession}>
@@ -1118,7 +1175,7 @@ export default function App() {
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => setBrowserLoginAccount(null)}
+                onClick={() => setBrowserLoginTarget(null)}
               >
                 بستن اعلان
               </Button>
@@ -1131,10 +1188,20 @@ export default function App() {
           <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center gap-1.5">
               <span className="text-[11px] text-[var(--fg-muted)]">وضعیت:</span>
-              <Badge variant={activeAccount?.is_logged_in ? "success" : "neutral"}>
+              <Badge
+                variant={
+                  activeAccount?.is_logged_in
+                    ? dryRun
+                      ? "warning"
+                      : "success"
+                    : "neutral"
+                }
+              >
                 {activeAccount
                   ? activeAccount.is_logged_in
-                    ? `متصل (${activeAccount.title})`
+                    ? dryRun
+                      ? `متصل شبیه‌ساز (${activeAccount.title})`
+                      : `متصل واقعی (${activeAccount.title})`
                     : `خارج (${activeAccount.title})`
                   : "بدون حساب فعال"}
               </Badge>
@@ -1190,7 +1257,7 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setDryRun((v) => !v)}
+              onClick={handleToggleGlobalDryRun}
               className={cn(
                 "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium cursor-pointer transition-colors",
                 dryRun
@@ -1260,9 +1327,18 @@ export default function App() {
               )}
             >
               <span>اطلاعات سفارش</span>
-              <span className="text-[11px] font-normal text-[var(--fg-muted)] tabular-nums">
-                {symbolName} ({symbolIsin})
-              </span>
+              <div className="flex items-center gap-2">
+                {marketStatus && (
+                  <Badge variant={marketStatus.is_live ? "success" : "warning"}>
+                    {marketStatus.is_live
+                      ? `${marketStatus.total_symbols.toLocaleString("fa-IR")} نماد آنلاین`
+                      : "آفلاین (VPN را خاموش کنید)"}
+                  </Badge>
+                )}
+                <span className="text-[11px] font-normal text-[var(--fg-muted)] tabular-nums">
+                  {symbolName} ({symbolIsin})
+                </span>
+              </div>
             </div>
 
             <div className="p-3 space-y-2 text-xs">
@@ -1299,8 +1375,8 @@ export default function App() {
                       className="h-8"
                     />
                     {symbolDropdownOpen && symbols.length > 0 && (
-                      <div className="absolute right-0 left-0 top-9 z-30 max-h-44 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)] shadow-xl">
-                        {symbols.slice(0, 10).map((s) => (
+                      <div className="absolute right-0 left-0 top-9 z-30 max-h-60 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)] shadow-xl">
+                        {symbols.slice(0, 40).map((s) => (
                           <button
                             key={s.isin}
                             type="button"
@@ -1318,11 +1394,17 @@ export default function App() {
                               }
                               setSymbolDropdownOpen(false);
                             }}
-                            className="flex w-full items-center justify-between px-3 py-1.5 text-xs hover:bg-[var(--surface-hover)] cursor-pointer text-right"
+                            className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-xs hover:bg-[var(--surface-hover)] cursor-pointer text-right"
                           >
-                            <span className="font-medium text-[var(--fg)]">{s.symbol}</span>
-                            <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
-                              سقف: {s.max_allowed_price.toLocaleString("fa-IR")}
+                            <div className="min-w-0">
+                              <span className="font-semibold text-[var(--fg)]">{s.symbol}</span>{" "}
+                              <span className="text-[10px] text-[var(--fg-subtle)] truncate">
+                                {s.company_name}
+                              </span>
+                            </div>
+                            <span className="shrink-0 text-[11px] text-[var(--fg-muted)] tabular-nums">
+                              آخرین: {s.last_price.toLocaleString("fa-IR")} · سقف:{" "}
+                              {s.max_allowed_price.toLocaleString("fa-IR")}
                             </span>
                           </button>
                         ))}
@@ -1332,11 +1414,12 @@ export default function App() {
                   <Button
                     variant="secondary"
                     size="icon"
-                    onClick={() => handleSearchSymbols(symbolQuery)}
-                    title="بروزرسانی نمادها"
-                    aria-label="بروزرسانی نمادها"
+                    disabled={refreshingMarket}
+                    onClick={handleRefreshMarketData}
+                    title="دریافت آنلاین لیست تمام نمادهای بورس و فرابورس"
+                    aria-label="بروزرسانی آنلاین نمادها"
                   >
-                    <RefreshCw size={13} />
+                    <RefreshCw size={13} className={refreshingMarket ? "animate-spin" : ""} />
                   </Button>
                 </div>
               </div>
@@ -1901,7 +1984,7 @@ export default function App() {
 
         <div className="flex items-center gap-2">
           <span className="text-[var(--fg-muted)]">نسخه:</span>
-          <Badge variant="alchemy">0.3.0</Badge>
+          <Badge variant="alchemy">0.4.0</Badge>
         </div>
       </footer>
 

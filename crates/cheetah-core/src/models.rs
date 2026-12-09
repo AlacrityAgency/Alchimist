@@ -174,14 +174,14 @@ impl BrokerKind {
     pub fn default_base_url(&self) -> &'static str {
         match self {
             Self::MofidEasyTrader => "https://d.easytrader.ir",
-            Self::MofidTitan => "https://titan.emofid.com",
+            Self::MofidTitan => "https://login.emofid.com",
             Self::AgahWeb => "https://online.agah.com",
-            Self::AgahOld => "https://bourse.agah.com",
+            Self::AgahOld => "https://online.agah.com",
             Self::ExirWeb => "https://exir.ir",
             Self::ExirOld => "https://old.exir.ir",
-            Self::FarabiHelium => "https://helium.farabixo.com",
+            Self::FarabiHelium => "https://farabixo.irfarabi.com",
             Self::NahayatNeoTrader => "https://neotrader.nahayatnegar.com",
-            Self::NahayatNahaRokh => "https://naharokh.nahayatnegar.com",
+            Self::NahayatNahaRokh => "https://neotrader.nahayatnegar.com",
             Self::OnlinePlus => "https://onlineplus.ir",
             Self::BidarTrader => "https://bidartrader.ir",
             Self::Chogan => "https://chogantrader.ir",
@@ -313,6 +313,15 @@ pub struct SymbolInfo {
     pub min_allowed_price: i64,
     pub max_allowed_price: i64,
     pub state: SymbolState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketDataStatus {
+    pub source: String,
+    pub total_symbols: usize,
+    pub is_live: bool,
+    pub updated_at: DateTime<Utc>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
