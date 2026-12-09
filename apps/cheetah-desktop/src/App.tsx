@@ -296,10 +296,17 @@ interface LoginDiagnostic {
   timestamp: string;
 }
 
-function normalizeCaptchaSrc(raw?: string | null): string | null {
+function toCaptchaDataUri(raw?: string | null): string | null {
   const t = raw?.trim();
   if (!t) return null;
-  return /^data:image\//i.test(t) ? t : `data:image/png;base64,${t}`;
+  if (/^data:image\//i.test(t)) return t;
+  if (t.startsWith("/9j/")) return `data:image/jpeg;base64,${t}`;
+  if (t.startsWith("R0lGOD")) return `data:image/gif;base64,${t}`;
+  return `data:image/png;base64,${t}`;
+}
+
+function normalizeCaptchaSrc(raw?: string | null): string | null {
+  return toCaptchaDataUri(raw);
 }
 
 function parseLoginDiagnostic(
@@ -1750,15 +1757,6 @@ export default function App() {
               <LogIn size={13} />
               ورود
             </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => handleOpenBrowserLogin(null)}
-              title="باز کردن سایت رسمی کارگزاری برای ورود واقعی (OTP/کپچا) و دریافت خودکار نشست"
-            >
-              <Globe size={13} className="text-[var(--accent-fg)]" />
-              ورود واقعی (مرورگر)
-            </Button>
             <Button variant="alchemy" size="sm" onClick={() => handleLogoutAccount(null)}>
               <LogOut size={13} />
               خروج
@@ -1859,6 +1857,15 @@ export default function App() {
               )}
             </div>
             <div className="flex items-center gap-1 shrink-0">
+              <Button
+                variant="secondary"
+                size="sm"
+                className="h-7"
+                title="در صورت نیاز به کپچای جاوااسکریپتی یا پرتال خاص، ورود جایگزین از طریق مرورگر را باز می‌کند"
+                onClick={() => void handleOpenBrowserLogin(null)}
+              >
+                <Globe size={12} className="text-[var(--accent-fg)]" /> ورود جایگزین (مرورگر)
+              </Button>
               <Button
                 variant="secondary"
                 size="sm"
@@ -2828,7 +2835,7 @@ export default function App() {
 
         <div className="flex items-center gap-2">
           <span className="text-[var(--fg-muted)]">نسخه:</span>
-          <Badge variant="alchemy">0.5.0</Badge>
+          <Badge variant="alchemy">0.6.0</Badge>
         </div>
       </footer>
 
@@ -3353,7 +3360,7 @@ export default function App() {
                   <th className="p-2 text-right">توکن / هدر نشست (اختیاری)</th>
                   <th className="p-2 text-center">Dry-Run</th>
                   <th className="p-2 text-right">تأخیر</th>
-                  <th className="p-2 text-left">ذخیره</th>
+                  <th className="p-2 text-left">عملیات</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-soft)]">
@@ -3485,31 +3492,62 @@ export default function App() {
                         </div>
                       </td>
                       <td className="p-2 align-top text-left">
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          className="h-7"
-                          onClick={async () => {
-                            const normalized: BrokerEndpointConfig = {
-                              ...cfg,
-                              base_url: cfg.base_url.trim(),
-                              web_login_url: cfg.web_login_url?.trim() || null,
-                            };
-                            try {
-                              await invoke("save_broker_config", { config: normalized });
-                              if (idx >= 0) {
-                                const copy = [...brokerConfigs];
-                                copy[idx] = normalized;
-                                setBrokerConfigs(copy);
+                        <div className="inline-flex items-center gap-1">
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            className="h-7"
+                            title="ورود جایگزین با مرورگر داخلی برای این کارگزاری"
+                            onClick={() => {
+                              setBrokersModalOpen(false);
+                              const matchingAcc =
+                                activeAccount?.broker === cfg.broker
+                                  ? activeAccount
+                                  : accounts.find((a) => a.broker === cfg.broker) ?? null;
+                              void handleOpenBrowserLogin(
+                                matchingAcc ?? {
+                                  id: "",
+                                  title: meta?.display_name_fa ?? cfg.broker,
+                                  category: "",
+                                  broker: cfg.broker,
+                                  username: "",
+                                  password: "",
+                                  buying_power: 0,
+                                  is_logged_in: false,
+                                  enabled: true,
+                                }
+                              );
+                            }}
+                          >
+                            <Globe size={12} className="text-[var(--accent-fg)]" />
+                            مرورگر
+                          </Button>
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            className="h-7"
+                            onClick={async () => {
+                              const normalized: BrokerEndpointConfig = {
+                                ...cfg,
+                                base_url: cfg.base_url.trim(),
+                                web_login_url: cfg.web_login_url?.trim() || null,
+                              };
+                              try {
+                                await invoke("save_broker_config", { config: normalized });
+                                if (idx >= 0) {
+                                  const copy = [...brokerConfigs];
+                                  copy[idx] = normalized;
+                                  setBrokerConfigs(copy);
+                                }
+                                notify("ذخیره شد");
+                              } catch (e) {
+                                notify(`خطا در ذخیره تنظیمات کارگزاری: ${String(e)}`);
                               }
-                              notify("ذخیره شد");
-                            } catch (e) {
-                              notify(`خطا در ذخیره تنظیمات کارگزاری: ${String(e)}`);
-                            }
-                          }}
-                        >
-                          ذخیره
-                        </Button>
+                            }}
+                          >
+                            ذخیره
+                          </Button>
+                        </div>
                       </td>
                     </tr>
                   );

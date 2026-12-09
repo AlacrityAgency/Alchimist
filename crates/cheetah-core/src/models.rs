@@ -216,6 +216,7 @@ impl BrokerKind {
     pub fn default_api_base_url(&self) -> &'static str {
         match self {
             Self::MofidEasyTrader | Self::MofidTitan => "https://api-mts.orbis.easytrader.ir",
+            Self::FarabiHelium => "https://gateway.farabixo.com/api/v2",
             Self::NahayatNeoTrader | Self::NahayatNahaRokh => "https://www.nahayatnegar.com",
             _ => self.default_base_url(),
         }
@@ -279,13 +280,19 @@ impl BrokerKind {
                 "این پلتفرم در کارگزاری‌های مختلف با زیردامنه اختصاصی ارائه می‌شود؛ در صورت نیاز آدرس دقیق پرتال کارگزاری را در تنظیمات ثبت کرده و از ورود واقعی (مرورگر) استفاده کنید."
             }
             Self::MofidEasyTrader | Self::MofidTitan => {
-                "کارگزاری مفید از احراز هویت OIDC/SSO (account.emofid.com به d.easytrader.ir) استفاده می‌کند؛ لطفا از «ورود واقعی (مرورگر)» استفاده کنید."
+                "ورود مستقیم از طریق OIDC مفید (login.emofid.com به d.easytrader.ir) با نام کاربری و کلمه عبور (و در صورت نیاز کپچا/کد تایید داخل برنامه) انجام می‌شود. ورود مرورگری در تنظیمات کارگزاری به‌عنوان پشتیبان موجود است."
             }
             Self::AgahWeb | Self::AgahOld => {
-                "کارگزاری آگاه از ورود SSO (auth.agah.com / my.agah.com به online.agah.com) و کپچای تحت وب استفاده می‌کند؛ لطفا از «ورود واقعی (مرورگر)» استفاده کنید."
+                "ورود مستقیم از طریق OIDC آگاه (auth.agah.com / my.agah.com) با نام کاربری، کلمه عبور و کپچای تصویری داخل برنامه انجام می‌شود. ورود مرورگری در تنظیمات کارگزاری به‌عنوان پشتیبان موجود است."
             }
-            Self::FarabiHelium | Self::NahayatNeoTrader | Self::NahayatNahaRokh | Self::BidarTrader => {
-                "این کارگزاری دارای ورود تحت وب (SPA/SSO) است؛ برای دریافت نشست معتبر از «ورود واقعی (مرورگر)» یا هدر/کوکی نشست استفاده کنید."
+            Self::FarabiHelium => {
+                "ورود مستقیم از طریق OIDC فارابی (account.irfarabi.com) با نام کاربری، کلمه عبور و کپچای تصویری/کد تایید داخل برنامه انجام می‌شود."
+            }
+            Self::NahayatNeoTrader | Self::NahayatNahaRokh => {
+                "ورود مستقیم از طریق API احراز هویت نهایت‌نگر (www.nahayatnegar.com/online/v2/api/auth) با نام کاربری، کلمه عبور و کد تایید داخل برنامه انجام می‌شود."
+            }
+            Self::BidarTrader => {
+                "این کارگزاری دارای ورود تحت وب (SPA/SSO) است؛ برای دریافت نشست معتبر می‌توانید از ورود پشتیبان (مرورگر در تنظیمات) یا هدر/کوکی نشست استفاده کنید."
             }
             Self::DanayanTrader | Self::HafezTrader | Self::SkyTrader | Self::Prana => {
                 "از پروتکل تدبیر آنلاین‌پلاس با کپچا/کد تایید کاربر یا «ورود واقعی (مرورگر)» پشتیبانی می‌کند."

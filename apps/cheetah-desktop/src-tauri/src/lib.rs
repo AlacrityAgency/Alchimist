@@ -625,7 +625,12 @@ async fn batch_login(
             }
 
             match adapter.login(&acc, captcha).await {
-                Ok(session) => {
+                Ok(mut session) => {
+                    if !session.dry_run {
+                        if let Ok(bp) = adapter.fetch_buying_power(&session).await {
+                            session.buying_power = bp;
+                        }
+                    }
                     acc.is_logged_in = true;
                     acc.buying_power = session.buying_power;
                     acc.bourse_code = session.bourse_code.clone();
@@ -745,7 +750,7 @@ async fn fetch_broker_captcha(
         .unwrap_or_else(|| format!("preview_{}", target_broker.id()));
     let challenge = adapter.fetch_captcha(&key).await.map_err(|err| match err {
         BrokerError::UnsupportedBroker => format!(
-            "کارگزاری {} از دریافت کپچای مستقیم API پشتیبانی نمی‌کند؛ لطفا از «ورود واقعی (مرورگر)» استفاده کنید.",
+            "کارگزاری {} از دریافت کپچای مستقیم API پشتیبانی نمی‌کند؛ در صورت نیاز از «ورود جایگزین (مرورگر)» در تنظیمات کارگزاری استفاده کنید.",
             target_broker.display_name_fa()
         ),
         other => other.to_string(),

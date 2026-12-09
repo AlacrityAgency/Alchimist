@@ -420,14 +420,18 @@ dependencies = [
 
 [[package]]
 name = "cheetah-brokers"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "cheetah-core",
  "chrono",
+ "rand 0.8.8",
+ "regex",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -436,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "cheetah-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -452,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "cheetah-desktop"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cheetah-brokers",
  "cheetah-core",
@@ -470,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "cheetah-marketdata"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cheetah-core",
  "chrono",
@@ -484,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "cheetah-scheduler"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cheetah-brokers",
  "cheetah-core",
@@ -497,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "cheetah-storage"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cheetah-core",
  "chrono",

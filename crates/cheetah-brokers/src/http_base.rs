@@ -1,15 +1,22 @@
 use crate::traits::{BrokerAdapter, BrokerError, CaptchaChallenge, SessionState};
 use async_trait::async_trait;
+use base64::{
+    engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL},
+    Engine as _,
+};
 use cheetah_core::{
     Account, ActiveOrder, ActiveOrderStatus, BrokerEndpointConfig, BrokerKind, BrokerProtocol,
     LatencyResult, OrderRequest, OrderResult, OrderSide, OrderValidity,
 };
 use chrono::Utc;
-use reqwest::{header, redirect, Client, StatusCode};
+use rand::RngCore;
+use regex::Regex;
+use reqwest::{header, redirect, Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -70,12 +77,300 @@ struct TadbirLoginData {
 }
 
 #[derive(Debug, Clone)]
-struct PendingTadbirChallenge {
-    captcha_key: Option<String>,
-    otp_guid: Option<String>,
-    contact_point: Option<String>,
-    cookies: Vec<(String, String)>,
-    created_at: Instant,
+enum PendingLoginChallenge {
+    Tadbir {
+        captcha_key: Option<String>,
+        otp_guid: Option<String>,
+        contact_point: Option<String>,
+        cookies: Vec<(String, String)>,
+        created_at: Instant,
+    },
+    MofidOidc {
+        authority: String,
+        redirect_uri: String,
+        code_verifier: String,
+        form_action: String,
+        verification_token: String,
+        return_url: String,
+        captcha_image_url: Option<String>,
+        captcha_field: Option<String>,
+        otp_action: Option<String>,
+        otp_field: Option<String>,
+        cookies: Vec<(String, String)>,
+        created_at: Instant,
+    },
+    AgahOidc {
+        authority: String,
+        redirect_uri: String,
+        code_verifier: String,
+        form_action: String,
+        verification_token: String,
+        return_url: String,
+        request_type_id: String,
+        invoker_system_key: String,
+        cap_id: String,
+        otp_action: Option<String>,
+        otp_field: Option<String>,
+        cookies: Vec<(String, String)>,
+        created_at: Instant,
+    },
+    FarabiOidc {
+        authority: String,
+        code_verifier: String,
+        return_url: String,
+        captcha_id: String,
+        mfa_challenge: Option<String>,
+        cookies: Vec<(String, String)>,
+        created_at: Instant,
+    },
+    Nahayat {
+        auth_url: String,
+        cookies: Vec<(String, String)>,
+        created_at: Instant,
+    },
+}
+
+impl PendingLoginChallenge {
+    fn created_at(&self) -> Instant {
+        match self {
+            Self::Tadbir { created_at, .. }
+            | Self::MofidOidc { created_at, .. }
+            | Self::AgahOidc { created_at, .. }
+            | Self::FarabiOidc { created_at, .. }
+            | Self::Nahayat { created_at, .. } => *created_at,
+        }
+    }
+
+    fn cookies_cloned(&self) -> Vec<(String, String)> {
+        match self {
+            Self::Tadbir { cookies, .. }
+            | Self::MofidOidc { cookies, .. }
+            | Self::AgahOidc { cookies, .. }
+            | Self::FarabiOidc { cookies, .. }
+            | Self::Nahayat { cookies, .. } => cookies.clone(),
+        }
+    }
+}
+
+fn generate_pkce_pair() -> (String, String, String) {
+    let mut verifier_bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut verifier_bytes);
+    let code_verifier = B64_URL.encode(verifier_bytes);
+
+    let mut hasher = Sha256::new();
+    hasher.update(code_verifier.as_bytes());
+    let challenge_digest = hasher.finalize();
+    let code_challenge = B64_URL.encode(challenge_digest);
+
+    let mut state_bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut state_bytes);
+    let state = B64_URL.encode(state_bytes);
+
+    (code_verifier, code_challenge, state)
+}
+
+fn html_unescape(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&#x2F;", "/")
+        .replace("&#x2B;", "+")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+fn extract_html_input_value(html: &str, input_name: &str) -> Option<String> {
+    static INPUT_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static NAME_DQ_RE: OnceLock<Regex> = OnceLock::new();
+    static NAME_SQ_RE: OnceLock<Regex> = OnceLock::new();
+    static VAL_DQ_RE: OnceLock<Regex> = OnceLock::new();
+    static VAL_SQ_RE: OnceLock<Regex> = OnceLock::new();
+
+    let tag_re = INPUT_TAG_RE.get_or_init(|| Regex::new(r"(?is)<input\b[^>]*>").unwrap());
+    let name_dq = NAME_DQ_RE.get_or_init(|| Regex::new(r#"(?is)\bname\s*=\s*"([^"]*)""#).unwrap());
+    let name_sq = NAME_SQ_RE.get_or_init(|| Regex::new(r"(?is)\bname\s*=\s*'([^']*)'").unwrap());
+    let val_dq = VAL_DQ_RE.get_or_init(|| Regex::new(r#"(?is)\bvalue\s*=\s*"([^"]*)""#).unwrap());
+    let val_sq = VAL_SQ_RE.get_or_init(|| Regex::new(r"(?is)\bvalue\s*=\s*'([^']*)'").unwrap());
+
+    for m in tag_re.find_iter(html) {
+        let tag = m.as_str();
+        let name_val = name_dq
+            .captures(tag)
+            .or_else(|| name_sq.captures(tag))
+            .and_then(|c| c.get(1).map(|g| g.as_str()));
+        if name_val.is_some_and(|n| n.eq_ignore_ascii_case(input_name)) {
+            if let Some(v) = val_dq
+                .captures(tag)
+                .or_else(|| val_sq.captures(tag))
+                .and_then(|c| c.get(1).map(|g| g.as_str()))
+            {
+                return Some(html_unescape(v));
+            }
+            return Some(String::new());
+        }
+    }
+    None
+}
+
+fn extract_html_form_action(html: &str) -> Option<String> {
+    static FORM_RE: OnceLock<Regex> = OnceLock::new();
+    static ACT_DQ_RE: OnceLock<Regex> = OnceLock::new();
+    static ACT_SQ_RE: OnceLock<Regex> = OnceLock::new();
+    let form_re = FORM_RE.get_or_init(|| Regex::new(r"(?is)<form\b[^>]*>").unwrap());
+    let act_dq = ACT_DQ_RE.get_or_init(|| Regex::new(r#"(?is)\baction\s*=\s*"([^"]*)""#).unwrap());
+    let act_sq = ACT_SQ_RE.get_or_init(|| Regex::new(r"(?is)\baction\s*=\s*'([^']*)'").unwrap());
+
+    for m in form_re.find_iter(html) {
+        let tag = m.as_str();
+        if let Some(act) = act_dq
+            .captures(tag)
+            .or_else(|| act_sq.captures(tag))
+            .and_then(|c| c.get(1).map(|g| g.as_str().trim()))
+        {
+            if !act.is_empty() {
+                return Some(html_unescape(act));
+            }
+        }
+    }
+    None
+}
+
+fn resolve_relative_url(base_url: &str, location: &str) -> String {
+    let trimmed = location.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed.to_string();
+    }
+    if let Ok(base) = Url::parse(base_url) {
+        if let Ok(joined) = base.join(trimmed) {
+            return joined.to_string();
+        }
+    }
+    if trimmed.starts_with('/') {
+        format!("{}{trimmed}", base_url.trim_end_matches('/'))
+    } else {
+        format!("{}/{trimmed}", base_url.trim_end_matches('/'))
+    }
+}
+
+fn extract_query_param(raw_url: &str, param_name: &str) -> Option<String> {
+    let parsed = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+        Url::parse(raw_url).ok()
+    } else {
+        Url::parse(&format!(
+            "https://placeholder.local/{}",
+            raw_url.trim_start_matches('/')
+        ))
+        .ok()
+    }?;
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k.eq_ignore_ascii_case(param_name))
+        .map(|(_, v)| v.into_owned())
+}
+
+fn detect_captcha_img_in_html(html: &str) -> Option<(String, Option<String>)> {
+    static IMG_RE: OnceLock<Regex> = OnceLock::new();
+    static SRC_DQ_RE: OnceLock<Regex> = OnceLock::new();
+    static SRC_SQ_RE: OnceLock<Regex> = OnceLock::new();
+    static INPUT_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static NAME_DQ_RE: OnceLock<Regex> = OnceLock::new();
+    let img_re = IMG_RE.get_or_init(|| Regex::new(r"(?is)<img\b[^>]*>").unwrap());
+    let src_dq = SRC_DQ_RE.get_or_init(|| Regex::new(r#"(?is)\bsrc\s*=\s*"([^"]*)""#).unwrap());
+    let src_sq = SRC_SQ_RE.get_or_init(|| Regex::new(r"(?is)\bsrc\s*=\s*'([^']*)'").unwrap());
+    let input_re = INPUT_TAG_RE.get_or_init(|| Regex::new(r"(?is)<input\b[^>]*>").unwrap());
+    let name_dq = NAME_DQ_RE.get_or_init(|| Regex::new(r#"(?is)\bname\s*=\s*"([^"]*)""#).unwrap());
+
+    let img_src = img_re.find_iter(html).find_map(|m| {
+        let tag = m.as_str();
+        let lower = tag.to_ascii_lowercase();
+        if lower.contains("captcha") {
+            src_dq
+                .captures(tag)
+                .or_else(|| src_sq.captures(tag))
+                .and_then(|c| c.get(1).map(|g| html_unescape(g.as_str())))
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        }
+    })?;
+
+    let captcha_field = input_re.find_iter(html).find_map(|m| {
+        let tag = m.as_str();
+        let lower = tag.to_ascii_lowercase();
+        if lower.contains("captcha") && !lower.contains("type=\"hidden\"") {
+            name_dq
+                .captures(tag)
+                .and_then(|c| c.get(1).map(|g| g.as_str().to_string()))
+        } else {
+            None
+        }
+    });
+
+    Some((img_src, captcha_field))
+}
+
+fn detect_otp_input_name(html: &str) -> Option<String> {
+    static INPUT_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static NAME_DQ_RE: OnceLock<Regex> = OnceLock::new();
+    let input_re = INPUT_TAG_RE.get_or_init(|| Regex::new(r"(?is)<input\b[^>]*>").unwrap());
+    let name_dq = NAME_DQ_RE.get_or_init(|| Regex::new(r#"(?is)\bname\s*=\s*"([^"]*)""#).unwrap());
+
+    let has_password = input_re
+        .find_iter(html)
+        .any(|m| m.as_str().to_ascii_lowercase().contains("type=\"password\""));
+    if has_password {
+        return None;
+    }
+    input_re.find_iter(html).find_map(|m| {
+        let tag = m.as_str();
+        let lower = tag.to_ascii_lowercase();
+        if lower.contains("type=\"hidden\"") {
+            return None;
+        }
+        let name = name_dq
+            .captures(tag)
+            .and_then(|c| c.get(1).map(|g| g.as_str()))?;
+        let nl = name.to_ascii_lowercase();
+        if nl.contains("otp")
+            || nl.contains("code")
+            || nl.contains("pin")
+            || nl.contains("token")
+            || nl.contains("twofactor")
+        {
+            Some(name.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn extract_html_error_fa(html: &str) -> Option<String> {
+    static ERR_BLOCK_RE: OnceLock<Regex> = OnceLock::new();
+    let err_re = ERR_BLOCK_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?is)<(?:div|span|p|li)[^>]*class\s*=\s*["'][^"']*(?:validation-summary-errors|field-validation-error|alert-danger|text-danger|error-message|notification-error)[^"']*["'][^>]*>(.*?)</(?:div|span|p|li)>"#,
+        )
+        .unwrap()
+    });
+
+    let mut msgs: Vec<String> = Vec::new();
+    for cap in err_re.captures_iter(html) {
+        if let Some(inner) = cap.get(1) {
+            let cleaned = html_unescape(&HttpBrokerAdapter::strip_html_tags(inner.as_str()));
+            let trimmed = cleaned.trim();
+            if !trimmed.is_empty() && !msgs.iter().any(|x| x == trimmed) {
+                msgs.push(trimmed.to_string());
+            }
+        }
+        if msgs.len() >= 3 {
+            break;
+        }
+    }
+    if !msgs.is_empty() {
+        return Some(msgs.join(" — "));
+    }
+    None
 }
 
 /// Deterministic queue/orderbook row estimation for dry-run testing.
@@ -372,13 +667,13 @@ pub struct HttpBrokerAdapter {
     config: RwLock<BrokerEndpointConfig>,
     client: Client,
     no_redirect_client: Client,
-    pending_challenges: RwLock<HashMap<String, PendingTadbirChallenge>>,
+    pending_challenges: RwLock<HashMap<String, PendingLoginChallenge>>,
 }
 
 impl HttpBrokerAdapter {
     pub fn new(config: BrokerEndpointConfig) -> Self {
         let timeout = Duration::from_millis(config.timeout_ms.max(1000));
-        let ua = "Alchimist/0.5 (Clean-Room Desktop Client)";
+        let ua = "Alchimist/0.6 (Clean-Room Desktop Client)";
         let client = Client::builder()
             .tcp_nodelay(true)
             .pool_max_idle_per_host(32)
@@ -566,18 +861,8 @@ impl HttpBrokerAdapter {
         }
     }
 
-    fn is_oidc_or_spa(kind: BrokerKind) -> bool {
-        matches!(
-            kind,
-            BrokerKind::MofidEasyTrader
-                | BrokerKind::MofidTitan
-                | BrokerKind::AgahWeb
-                | BrokerKind::AgahOld
-                | BrokerKind::FarabiHelium
-                | BrokerKind::NahayatNeoTrader
-                | BrokerKind::NahayatNahaRokh
-                | BrokerKind::BidarTrader
-        )
+    fn is_browser_only_spa(kind: BrokerKind) -> bool {
+        matches!(kind, BrokerKind::BidarTrader)
     }
 
     fn is_html_response(content_type: Option<&str>, body: &str) -> bool {
@@ -654,13 +939,13 @@ impl HttpBrokerAdapter {
         if !excerpt.is_empty() {
             msg.push_str(&format!(" — {excerpt}"));
         }
-        if Self::is_oidc_or_spa(kind) {
+        if Self::is_browser_only_spa(kind) {
             msg.push_str(
-                " | راهنما: این کارگزاری از ورود مبتنی بر مرورگر/SSO (OIDC/SPA) استفاده می‌کند؛ لطفا از دکمه «ورود واقعی (مرورگر)» استفاده کنید.",
+                " | راهنما: این کارگزاری دارای ورود تحت وب SPA است؛ در صورت خطا از دکمه «ورود جایگزین (مرورگر)» در تنظیمات استفاده کنید.",
             );
         } else if kind.requires_custom_portal_url() {
             msg.push_str(
-                " | راهنما: لطفا آدرس دقیق پرتال کارگزاری خود را در تنظیمات وارد کرده یا از دکمه «ورود واقعی (مرورگر)» استفاده کنید.",
+                " | راهنما: لطفا آدرس دقیق پرتال کارگزاری خود را در تنظیمات کارگزاری وارد کنید.",
             );
         } else {
             msg.push_str(&format!(" | {}", kind.auth_notes_fa()));
@@ -878,17 +1163,17 @@ impl HttpBrokerAdapter {
         req
     }
 
-    fn get_pending_challenge(&self, account_id: &str) -> Option<PendingTadbirChallenge> {
+    fn get_pending_challenge(&self, account_id: &str) -> Option<PendingLoginChallenge> {
         let guard = self.pending_challenges.read().ok()?;
         let item = guard.get(account_id)?;
-        if item.created_at.elapsed() <= CHALLENGE_TTL {
+        if item.created_at().elapsed() <= CHALLENGE_TTL {
             Some(item.clone())
         } else {
             None
         }
     }
 
-    fn set_pending_challenge(&self, account_id: &str, challenge: PendingTadbirChallenge) {
+    fn set_pending_challenge(&self, account_id: &str, challenge: PendingLoginChallenge) {
         if let Ok(mut guard) = self.pending_challenges.write() {
             guard.insert(account_id.to_string(), challenge);
         }
@@ -1035,11 +1320,14 @@ impl HttpBrokerAdapter {
         let manual_captcha = manual_captcha.map(str::trim).filter(|s| !s.is_empty());
 
         let pending = self.get_pending_challenge(&account.id);
-        let mut cookies = pending
-            .as_ref()
-            .map(|p| p.cookies.clone())
-            .unwrap_or_default();
-        let mut captcha_key = pending.as_ref().and_then(|p| p.captcha_key.clone());
+        let (mut cookies, mut captcha_key) = match &pending {
+            Some(PendingLoginChallenge::Tadbir {
+                cookies,
+                captcha_key,
+                ..
+            }) => (cookies.clone(), captcha_key.clone()),
+            _ => (Vec::new(), None),
+        };
 
         if manual_captcha.is_none() {
             let failed_ip_url =
@@ -1070,7 +1358,7 @@ impl HttpBrokerAdapter {
                                 .await?;
                             self.set_pending_challenge(
                                 &account.id,
-                                PendingTadbirChallenge {
+                                PendingLoginChallenge::Tadbir {
                                     captcha_key: Some(ck),
                                     otp_guid: None,
                                     contact_point: None,
@@ -1092,7 +1380,7 @@ impl HttpBrokerAdapter {
                 .await?;
             self.set_pending_challenge(
                 &account.id,
-                PendingTadbirChallenge {
+                PendingLoginChallenge::Tadbir {
                     captcha_key: Some(ck),
                     otp_guid: None,
                     contact_point: None,
@@ -1176,7 +1464,7 @@ impl HttpBrokerAdapter {
                 {
                     self.set_pending_challenge(
                         &account.id,
-                        PendingTadbirChallenge {
+                        PendingLoginChallenge::Tadbir {
                             captcha_key: Some(new_ck),
                             otp_guid: None,
                             contact_point: None,
@@ -1231,7 +1519,7 @@ impl HttpBrokerAdapter {
             };
             self.set_pending_challenge(
                 &account.id,
-                PendingTadbirChallenge {
+                PendingLoginChallenge::Tadbir {
                     captcha_key,
                     otp_guid: Some(token),
                     contact_point: Some(contact_point.to_string()),
@@ -1248,6 +1536,1662 @@ impl HttpBrokerAdapter {
 
         self.complete_tadbir_set_cookie(&web_base, cfg, account, &data, &token, &mut cookies)
             .await
+    }
+
+    fn custom_non_default<'a>(candidate: Option<&'a str>, default_val: &str) -> Option<String> {
+        let trimmed = candidate.map(str::trim).unwrap_or("").trim_end_matches('/');
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(default_val.trim_end_matches('/')) {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    fn oidc_authority_for(cfg: &BrokerEndpointConfig, default_authority: &str) -> String {
+        Self::custom_non_default(
+            cfg.web_login_url.as_deref(),
+            cfg.broker.default_web_login_url(),
+        )
+        .or_else(|| {
+            Self::custom_non_default(Some(cfg.base_url.as_str()), cfg.broker.default_base_url())
+        })
+        .unwrap_or_else(|| default_authority.trim_end_matches('/').to_string())
+    }
+
+    fn oidc_redirect_uri_for(
+        cfg: &BrokerEndpointConfig,
+        default_redirect: &str,
+        callback_suffix: &str,
+    ) -> String {
+        if let Some(custom_base) =
+            Self::custom_non_default(Some(cfg.base_url.as_str()), cfg.broker.default_base_url())
+        {
+            if callback_suffix.is_empty() {
+                custom_base
+            } else {
+                format!("{custom_base}{callback_suffix}")
+            }
+        } else {
+            default_redirect.to_string()
+        }
+    }
+
+    async fn fetch_image_base64(
+        &self,
+        img_url: &str,
+        referer: &str,
+        cookies: &mut Vec<(String, String)>,
+    ) -> Result<String, BrokerError> {
+        let mut req = self.client.get(img_url).header("Referer", referer);
+        if let Some(c) = Self::format_cookie_header(cookies) {
+            req = req.header("Cookie", c);
+        }
+        let resp = req.send().await.map_err(|e| {
+            BrokerError::AuthFailed(format!("خطا در دریافت تصویر کپچا از {img_url}: {e}"))
+        })?;
+        let status = resp.status();
+        Self::collect_set_cookies(resp.headers(), cookies);
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let bytes = resp.bytes().await.map_err(|e| {
+            BrokerError::Protocol(format!("خطا در خواندن تصویر کپچا از {img_url}: {e}"))
+        })?;
+        if !status.is_success() {
+            return Err(BrokerError::AuthFailed(format!(
+                "دریافت تصویر کپچا ناموفق بود (HTTP {} از {img_url})",
+                status.as_u16()
+            )));
+        }
+        if let Some(ct_str) = ct.as_deref() {
+            if ct_str.to_ascii_lowercase().contains("application/json") {
+                if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                    if let Some(b64) = v
+                        .get("base64")
+                        .or_else(|| v.get("image"))
+                        .and_then(|x| x.as_str())
+                    {
+                        return Ok(Self::strip_data_uri_prefix(b64));
+                    }
+                }
+            }
+        }
+        Ok(B64_STD.encode(&bytes))
+    }
+
+    async fn follow_redirects_for_html_or_code(
+        &self,
+        start_url: &str,
+        authority: &str,
+        cookies: &mut Vec<(String, String)>,
+    ) -> Result<(String, Option<String>, Option<String>), BrokerError> {
+        let mut current = start_url.to_string();
+        for _ in 0..8 {
+            let mut req = self
+                .no_redirect_client
+                .get(&current)
+                .header("Referer", format!("{authority}/"));
+            if let Some(c) = Self::format_cookie_header(cookies) {
+                req = req.header("Cookie", c);
+            }
+            let resp = req.send().await.map_err(|e| {
+                BrokerError::AuthFailed(format!(
+                    "خطا در اتصال به {current}: {e} — {}",
+                    self.kind.auth_notes_fa()
+                ))
+            })?;
+            let status = resp.status();
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let loc = resp
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            Self::collect_set_cookies(resp.headers(), cookies);
+
+            if status.is_redirection() {
+                if let Some(loc_raw) = loc {
+                    let next_url = resolve_relative_url(&current, &loc_raw);
+                    if let Some(code) = extract_query_param(&next_url, "code") {
+                        return Ok((next_url, None, Some(code)));
+                    }
+                    current = next_url;
+                    continue;
+                }
+            }
+
+            let body = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(BrokerError::AuthFailed(Self::format_http_diagnostic(
+                    self.kind,
+                    &current,
+                    status,
+                    ct.as_deref(),
+                    &body,
+                )));
+            }
+            return Ok((current, Some(body), None));
+        }
+        Err(BrokerError::Protocol(format!(
+            "تعداد ریدایرکت‌های ورود از حد مجاز فراتر رفت ({current})"
+        )))
+    }
+
+    async fn exchange_oidc_code(
+        &self,
+        authority: &str,
+        client_id: &str,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: &str,
+        cookies: &[(String, String)],
+    ) -> Result<String, BrokerError> {
+        let token_url = Self::join_url(authority, "/connect/token");
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("client_id", client_id),
+            ("code", code),
+            ("redirect_uri", redirect_uri),
+            ("code_verifier", code_verifier),
+        ];
+        let mut req = self
+            .client
+            .post(&token_url)
+            .header("Origin", authority)
+            .header("Referer", format!("{authority}/"))
+            .form(&form);
+        if let Some(c) = Self::format_cookie_header(cookies) {
+            req = req.header("Cookie", c);
+        }
+        let resp = req.send().await.map_err(|e| {
+            BrokerError::AuthFailed(format!("خطا در دریافت توکن OIDC از {token_url}: {e}"))
+        })?;
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(BrokerError::AuthFailed(Self::format_http_diagnostic(
+                self.kind,
+                &token_url,
+                status,
+                ct.as_deref(),
+                &body,
+            )));
+        }
+        let val: Value = serde_json::from_str(&body).map_err(|e| {
+            BrokerError::Protocol(format!(
+                "پاسخ غیرJSON در دریافت توکن OIDC از {token_url}: {e} — {}",
+                Self::clean_excerpt(&body, 140)
+            ))
+        })?;
+        val.get("access_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                BrokerError::AuthFailed(format!(
+                    "فیلد access_token در پاسخ {token_url} یافت نشد: {}",
+                    Self::clean_excerpt(&body, 140)
+                ))
+            })
+    }
+
+    async fn fetch_agah_captcha_internal(
+        &self,
+        authority: &str,
+        cookies: &mut Vec<(String, String)>,
+    ) -> Result<(String, String), BrokerError> {
+        let cap_url = Self::join_url(authority, "/Captcha/Captcha");
+        let mut req = self
+            .client
+            .get(&cap_url)
+            .header("Origin", authority)
+            .header("Referer", format!("{authority}/Account/Login"));
+        if let Some(c) = Self::format_cookie_header(cookies) {
+            req = req.header("Cookie", c);
+        }
+        let resp = req.send().await.map_err(|e| {
+            BrokerError::AuthFailed(format!("خطا در دریافت کپچای آگاه از {cap_url}: {e}"))
+        })?;
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        Self::collect_set_cookies(resp.headers(), cookies);
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() || Self::is_html_response(ct.as_deref(), &body) {
+            return Err(BrokerError::AuthFailed(Self::format_http_diagnostic(
+                self.kind,
+                &cap_url,
+                status,
+                ct.as_deref(),
+                &body,
+            )));
+        }
+        let val: Value = serde_json::from_str(&body).map_err(|e| {
+            BrokerError::Protocol(format!("پاسخ نامعتبر کپچای آگاه از {cap_url}: {e}"))
+        })?;
+        let raw_img = val
+            .get("base64")
+            .or_else(|| val.get("image"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let cap_id = val
+            .get("id")
+            .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
+            .unwrap_or_default();
+        if raw_img.trim().is_empty() {
+            return Err(BrokerError::Protocol("تصویر کپچای آگاه خالی است".into()));
+        }
+        Ok((Self::strip_data_uri_prefix(raw_img), cap_id))
+    }
+
+    async fn fetch_farabi_captcha_internal(
+        &self,
+        authority: &str,
+        cookies: &mut Vec<(String, String)>,
+    ) -> Result<(String, String), BrokerError> {
+        let cap_url = Self::join_url(authority, "/api/v1/captcha/image");
+        let mut req = self
+            .client
+            .get(&cap_url)
+            .header("Origin", authority)
+            .header("Referer", format!("{authority}/Account/Login"));
+        if let Some(c) = Self::format_cookie_header(cookies) {
+            req = req.header("Cookie", c);
+        }
+        let resp = req.send().await.map_err(|e| {
+            BrokerError::AuthFailed(format!("خطا در دریافت کپچای فارابی از {cap_url}: {e}"))
+        })?;
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        Self::collect_set_cookies(resp.headers(), cookies);
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() || Self::is_html_response(ct.as_deref(), &body) {
+            return Err(BrokerError::AuthFailed(Self::format_http_diagnostic(
+                self.kind,
+                &cap_url,
+                status,
+                ct.as_deref(),
+                &body,
+            )));
+        }
+        let val: Value = serde_json::from_str(&body).map_err(|e| {
+            BrokerError::Protocol(format!("پاسخ نامعتبر کپچای فارابی از {cap_url}: {e}"))
+        })?;
+        let result = val.get("result").unwrap_or(&val);
+        let img = result
+            .get("image")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let cid = result
+            .get("captchaId")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if img.trim().is_empty() || cid.trim().is_empty() {
+            return Err(BrokerError::Protocol(
+                "تصویر یا شناسه کپچای فارابی خالی است".into(),
+            ));
+        }
+        Ok((Self::strip_data_uri_prefix(img), cid.to_string()))
+    }
+
+    async fn login_mofid_oidc(
+        &self,
+        account: &Account,
+        cfg: &BrokerEndpointConfig,
+        manual_captcha: Option<&str>,
+    ) -> Result<SessionState, BrokerError> {
+        let authority = Self::oidc_authority_for(cfg, "https://login.emofid.com");
+        let redirect_uri = Self::oidc_redirect_uri_for(
+            cfg,
+            "https://d.easytrader.ir/auth-callback",
+            "/auth-callback",
+        );
+        let manual_cap = manual_captcha.map(str::trim).filter(|s| !s.is_empty());
+
+        let (
+            code_verifier,
+            form_action,
+            verification_token,
+            return_url,
+            captcha_field,
+            mut cookies,
+        ) = if let (Some(_), Some(PendingLoginChallenge::MofidOidc {
+            authority: p_auth,
+            redirect_uri: _p_redir,
+            code_verifier,
+            form_action,
+            verification_token,
+            return_url,
+            captcha_field,
+            cookies,
+            ..
+        })) = (manual_cap, self.get_pending_challenge(&account.id))
+        {
+            if p_auth == authority {
+                (
+                    code_verifier,
+                    form_action,
+                    verification_token,
+                    return_url,
+                    captcha_field,
+                    cookies,
+                )
+            } else {
+                (String::new(), String::new(), String::new(), String::new(), None, Vec::new())
+            }
+        } else {
+            (String::new(), String::new(), String::new(), String::new(), None, Vec::new())
+        };
+
+        let (code_verifier, form_action, verification_token, return_url, captcha_field, mut cookies) =
+            if !code_verifier.is_empty() && !form_action.is_empty() {
+                (
+                    code_verifier,
+                    form_action,
+                    verification_token,
+                    return_url,
+                    captcha_field,
+                    cookies,
+                )
+            } else {
+                let (cv, cc, state) = generate_pkce_pair();
+                let mut auth_url = Url::parse(&Self::join_url(&authority, "/connect/authorize"))
+                    .map_err(|e| BrokerError::Protocol(format!("آدرس OIDC مفید نامعتبر: {e}")))?;
+                auth_url
+                    .query_pairs_mut()
+                    .append_pair("client_id", "easy_pkce")
+                    .append_pair("redirect_uri", &redirect_uri)
+                    .append_pair("response_type", "code")
+                    .append_pair("scope", "easy2_api mts_api openid profile login_delegation-api")
+                    .append_pair("code_challenge", &cc)
+                    .append_pair("code_challenge_method", "S256")
+                    .append_pair("state", &state);
+
+                let (login_page_url, html_opt, immediate_code) = self
+                    .follow_redirects_for_html_or_code(auth_url.as_str(), &authority, &mut cookies)
+                    .await?;
+                if let Some(code) = immediate_code {
+                    let token = self
+                        .exchange_oidc_code(
+                            &authority,
+                            "easy_pkce",
+                            &code,
+                            &redirect_uri,
+                            &cv,
+                            &cookies,
+                        )
+                        .await?;
+                    self.clear_pending_challenge(&account.id);
+                    return Ok(SessionState {
+                        account_id: account.id.clone(),
+                        broker: self.kind,
+                        token,
+                        cookie_header: Self::format_cookie_header(&cookies),
+                        buying_power: account.buying_power,
+                        bourse_code: account.bourse_code.clone(),
+                        logged_in_at: Utc::now(),
+                        dry_run: false,
+                    });
+                }
+
+                let html = html_opt.unwrap_or_default();
+                let raw_action = extract_html_form_action(&html).unwrap_or_else(|| "/Login".into());
+                let action_url = resolve_relative_url(&login_page_url, &raw_action);
+                let rv_token =
+                    extract_html_input_value(&html, "__RequestVerificationToken").unwrap_or_default();
+                let ret_url = extract_html_input_value(&html, "ReturnUrl")
+                    .or_else(|| extract_query_param(&login_page_url, "ReturnUrl"))
+                    .unwrap_or_default();
+
+                let mut detected_cap_field = None;
+                if let Some((img_src, field_name)) = detect_captcha_img_in_html(&html) {
+                    detected_cap_field = field_name.clone();
+                    if manual_cap.is_none() {
+                        let img_url = resolve_relative_url(&login_page_url, &img_src);
+                        let img_b64 = self
+                            .fetch_image_base64(&img_url, &login_page_url, &mut cookies)
+                            .await?;
+                        self.set_pending_challenge(
+                            &account.id,
+                            PendingLoginChallenge::MofidOidc {
+                                authority: authority.clone(),
+                                redirect_uri: redirect_uri.clone(),
+                                code_verifier: cv,
+                                form_action: action_url,
+                                verification_token: rv_token,
+                                return_url: ret_url,
+                                captcha_image_url: Some(img_url),
+                                captcha_field: field_name,
+                                otp_action: None,
+                                otp_field: None,
+                                cookies,
+                                created_at: Instant::now(),
+                            },
+                        );
+                        return Err(BrokerError::CaptchaRequired {
+                            captcha_image_base64: Some(img_b64),
+                            detail: "لطفا کد امنیتی کارگزاری مفید را وارد کنید".into(),
+                        });
+                    }
+                }
+
+                (
+                    cv,
+                    action_url,
+                    rv_token,
+                    ret_url,
+                    detected_cap_field,
+                    cookies,
+                )
+            };
+
+        let mut form: Vec<(String, String)> = vec![
+            ("Username".into(), account.username.clone()),
+            ("Password".into(), account.password.clone()),
+            ("__RequestVerificationToken".into(), verification_token.clone()),
+        ];
+        if !return_url.is_empty() {
+            form.push(("ReturnUrl".into(), return_url.clone()));
+        }
+        if let Some(cap) = manual_cap {
+            let field = captcha_field.clone().unwrap_or_else(|| "Captcha".into());
+            form.push((field, cap.to_string()));
+        }
+
+        let mut req = self
+            .no_redirect_client
+            .post(&form_action)
+            .header("Origin", &authority)
+            .header("Referer", format!("{authority}/Login"))
+            .form(&form);
+        if let Some(c) = Self::format_cookie_header(&cookies) {
+            req = req.header("Cookie", c);
+        }
+
+        let resp = req.send().await.map_err(|e| {
+            BrokerError::AuthFailed(format!("خطا در ارسال فرم ورود مفید به {form_action}: {e}"))
+        })?;
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let loc = resp
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        Self::collect_set_cookies(resp.headers(), &mut cookies);
+
+        if status.is_redirection() {
+            let Some(loc_raw) = loc else {
+                return Err(BrokerError::Protocol("ریدایرکت بدون آدرس از صفحه ورود مفید".into()));
+            };
+            let next_url = resolve_relative_url(&form_action, &loc_raw);
+            if let Some(code) = extract_query_param(&next_url, "code") {
+                let token = self
+                    .exchange_oidc_code(
+                        &authority,
+                        "easy_pkce",
+                        &code,
+                        &redirect_uri,
+                        &code_verifier,
+                        &cookies,
+                    )
+                    .await?;
+                self.clear_pending_challenge(&account.id);
+                return Ok(SessionState {
+                    account_id: account.id.clone(),
+                    broker: self.kind,
+                    token,
+                    cookie_header: Self::format_cookie_header(&cookies),
+                    buying_power: account.buying_power,
+                    bourse_code: account.bourse_code.clone(),
+                    logged_in_at: Utc::now(),
+                    dry_run: false,
+                });
+            }
+
+            let (landed_url, html_opt, code_opt) = self
+                .follow_redirects_for_html_or_code(&next_url, &authority, &mut cookies)
+                .await?;
+            if let Some(code) = code_opt {
+                let token = self
+                    .exchange_oidc_code(
+                        &authority,
+                        "easy_pkce",
+                        &code,
+                        &redirect_uri,
+                        &code_verifier,
+                        &cookies,
+                    )
+                    .await?;
+                self.clear_pending_challenge(&account.id);
+                return Ok(SessionState {
+                    account_id: account.id.clone(),
+                    broker: self.kind,
+                    token,
+                    cookie_header: Self::format_cookie_header(&cookies),
+                    buying_power: account.buying_power,
+                    bourse_code: account.bourse_code.clone(),
+                    logged_in_at: Utc::now(),
+                    dry_run: false,
+                });
+            }
+
+            let html = html_opt.unwrap_or_default();
+            let lower_landed = landed_url.to_ascii_lowercase();
+            if let Some(otp_field) = detect_otp_input_name(&html).or_else(|| {
+                (lower_landed.contains("otp")
+                    || lower_landed.contains("twofactor")
+                    || lower_landed.contains("verify")
+                    || lower_landed.contains("sms")
+                    || lower_landed.contains("confirm"))
+                .then(|| "Code".to_string())
+            }) {
+                let otp_action = extract_html_form_action(&html)
+                    .map(|a| resolve_relative_url(&landed_url, &a))
+                    .unwrap_or_else(|| landed_url.clone());
+                let otp_rv = extract_html_input_value(&html, "__RequestVerificationToken")
+                    .unwrap_or(verification_token);
+                let otp_ret =
+                    extract_html_input_value(&html, "ReturnUrl").unwrap_or(return_url);
+                self.set_pending_challenge(
+                    &account.id,
+                    PendingLoginChallenge::MofidOidc {
+                        authority,
+                        redirect_uri,
+                        code_verifier,
+                        form_action: otp_action.clone(),
+                        verification_token: otp_rv,
+                        return_url: otp_ret,
+                        captcha_image_url: None,
+                        captcha_field: None,
+                        otp_action: Some(otp_action),
+                        otp_field: Some(otp_field),
+                        cookies,
+                        created_at: Instant::now(),
+                    },
+                );
+                return Err(BrokerError::OtpRequired {
+                    contact_point: "otp".into(),
+                    destination: None,
+                    detail: "کد تایید دو مرحله‌ای کارگزاری مفید را وارد کنید".into(),
+                });
+            }
+
+            if let Some((img_src, field_name)) = detect_captcha_img_in_html(&html) {
+                let img_url = resolve_relative_url(&landed_url, &img_src);
+                let img_b64 = self
+                    .fetch_image_base64(&img_url, &landed_url, &mut cookies)
+                    .await?;
+                let next_action = extract_html_form_action(&html)
+                    .map(|a| resolve_relative_url(&landed_url, &a))
+                    .unwrap_or(form_action);
+                let next_rv = extract_html_input_value(&html, "__RequestVerificationToken")
+                    .unwrap_or(verification_token);
+                self.set_pending_challenge(
+                    &account.id,
+                    PendingLoginChallenge::MofidOidc {
+                        authority,
+                        redirect_uri,
+                        code_verifier,
+                        form_action: next_action,
+                        verification_token: next_rv,
+                        return_url,
+                        captcha_image_url: Some(img_url),
+                        captcha_field: field_name,
+                        otp_action: None,
+                        otp_field: None,
+                        cookies,
+                        created_at: Instant::now(),
+                    },
+                );
+                return Err(BrokerError::CaptchaRequired {
+                    captcha_image_base64: Some(img_b64),
+                    detail: extract_html_error_fa(&html)
+                        .unwrap_or_else(|| "لطفا کد امنیتی کارگزاری مفید را وارد کنید".into()),
+                });
+            }
+
+            let err_msg = extract_html_error_fa(&html).unwrap_or_else(|| {
+                format!(
+                    "ورود به مفید تکمیل نشد (هدایت به {landed_url}) — {}",
+                    Self::clean_excerpt(&html, 140)
+                )
+            });
+            return Err(BrokerError::AuthFailed(err_msg));
+        }
+
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(BrokerError::AuthFailed(Self::format_http_diagnostic(
+                self.kind,
+                &form_action,
+                status,
+                ct.as_deref(),
+                &body,
+            )));
+        }
+
+        if let Some(otp_field) = detect_otp_input_name(&body) {
+            let otp_action = extract_html_form_action(&body)
+                .map(|a| resolve_relative_url(&form_action, &a))
+                .unwrap_or(form_action.clone());
+            let otp_rv = extract_html_input_value(&body, "__RequestVerificationToken")
+                .unwrap_or(verification_token);
+            let otp_ret = extract_html_input_value(&body, "ReturnUrl").unwrap_or(return_url);
+            self.set_pending_challenge(
+                &account.id,
+                PendingLoginChallenge::MofidOidc {
+                    authority,
+                    redirect_uri,
+                    code_verifier,
+                    form_action: otp_action.clone(),
+                    verification_token: otp_rv,
+                    return_url: otp_ret,
+                    captcha_image_url: None,
+                    captcha_field: None,
+                    otp_action: Some(otp_action),
+                    otp_field: Some(otp_field),
+                    cookies,
+                    created_at: Instant::now(),
+                },
+            );
+            return Err(BrokerError::OtpRequired {
+                contact_point: "otp".into(),
+                destination: None,
+                detail: "کد تایید دو مرحله‌ای کارگزاری مفید را وارد کنید".into(),
+            });
+        }
+
+        if let Some((img_src, field_name)) = detect_captcha_img_in_html(&body) {
+            let img_url = resolve_relative_url(&form_action, &img_src);
+            let img_b64 = self
+                .fetch_image_base64(&img_url, &form_action, &mut cookies)
+                .await?;
+            let next_action = extract_html_form_action(&body)
+                .map(|a| resolve_relative_url(&form_action, &a))
+                .unwrap_or(form_action);
+            let next_rv = extract_html_input_value(&body, "__RequestVerificationToken")
+                .unwrap_or(verification_token);
+            self.set_pending_challenge(
+                &account.id,
+                PendingLoginChallenge::MofidOidc {
+                    authority,
+                    redirect_uri,
+                    code_verifier,
+                    form_action: next_action,
+                    verification_token: next_rv,
+                    return_url,
+                    captcha_image_url: Some(img_url),
+                    captcha_field: field_name,
+                    otp_action: None,
+                    otp_field: None,
+                    cookies,
+                    created_at: Instant::now(),
+                },
+            );
+            return Err(BrokerError::CaptchaRequired {
+                captcha_image_base64: Some(img_b64),
+                detail: extract_html_error_fa(&body)
+                    .unwrap_or_else(|| "لطفا کد امنیتی کارگزاری مفید را وارد کنید".into()),
+            });
+        }
+
+        let err_msg = extract_html_error_fa(&body).unwrap_or_else(|| {
+            format!(
+                "نام کاربری یا کلمه عبور کارگزاری مفید پذیرفته نشد ({form_action})"
+            )
+        });
+        Err(BrokerError::AuthFailed(err_msg))
+    }
+
+    async fn login_agah_oidc(
+        &self,
+        account: &Account,
+        cfg: &BrokerEndpointConfig,
+        manual_captcha: Option<&str>,
+    ) -> Result<SessionState, BrokerError> {
+        let authority = Self::oidc_authority_for(cfg, "https://auth.agah.com");
+        let redirect_uri = Self::oidc_redirect_uri_for(cfg, "https://online.agah.com", "");
+        let manual_cap = manual_captcha.map(str::trim).filter(|s| !s.is_empty());
+
+        let pending = self.get_pending_challenge(&account.id);
+        let ready_state = match (&manual_cap, pending) {
+            (
+                Some(cap),
+                Some(PendingLoginChallenge::AgahOidc {
+                    authority: p_auth,
+                    redirect_uri: _p_redir,
+                    code_verifier,
+                    form_action,
+                    verification_token,
+                    return_url,
+                    request_type_id,
+                    invoker_system_key,
+                    cap_id,
+                    cookies,
+                    ..
+                }),
+            ) if p_auth == authority => Some((
+                cap.to_string(),
+                code_verifier,
+                form_action,
+                verification_token,
+                return_url,
+                request_type_id,
+                invoker_system_key,
+                cap_id,
+                cookies,
+            )),
+            _ => None,
+        };
+
+        let Some((
+            cap,
+            code_verifier,
+            form_action,
+            verification_token,
+            return_url,
+            request_type_id,
+            invoker_system_key,
+            cap_id,
+            mut cookies,
+        )) = ready_state
+        else {
+            let (cv, cc, state) = generate_pkce_pair();
+            let mut cookies = Vec::new();
+            let mut auth_url = Url::parse(&Self::join_url(&authority, "/connect/authorize"))
+                .map_err(|e| BrokerError::Protocol(format!("آدرس OIDC آگاه نامعتبر: {e}")))?;
+            auth_url
+                .query_pairs_mut()
+                .append_pair("client_id", "tse_online_client_spa")
+                .append_pair("redirect_uri", &redirect_uri)
+                .append_pair("response_type", "code")
+                .append_pair("scope", "openid profile offline_access")
+                .append_pair("code_challenge", &cc)
+                .append_pair("code_challenge_method", "S256")
+                .append_pair("state", &state);
+
+            let (login_page_url, html_opt, immediate_code) = self
+                .follow_redirects_for_html_or_code(auth_url.as_str(), &authority, &mut cookies)
+                .await?;
+            if let Some(code) = immediate_code {
+                let token = self
+                    .exchange_oidc_code(
+                        &authority,
+                        "tse_online_client_spa",
+                        &code,
+                        &redirect_uri,
+                        &cv,
+                        &cookies,
+                    )
+                    .await?;
+                self.clear_pending_challenge(&account.id);
+                return Ok(SessionState {
+                    account_id: account.id.clone(),
+                    broker: self.kind,
+                    token,
+                    cookie_header: Self::format_cookie_header(&cookies),
+                    buying_power: account.buying_power,
+                    bourse_code: account.bourse_code.clone(),
+                    logged_in_at: Utc::now(),
+                    dry_run: false,
+                });
+            }
+
+            let html = html_opt.unwrap_or_default();
+            let raw_action =
+                extract_html_form_action(&html).unwrap_or_else(|| "/?handler=Login".into());
+            let action_url = resolve_relative_url(&login_page_url, &raw_action);
+            let rv_token =
+                extract_html_input_value(&html, "__RequestVerificationToken").unwrap_or_default();
+            let ret_url = extract_html_input_value(&html, "ReturnUrl")
+                .or_else(|| extract_query_param(&login_page_url, "ReturnUrl"))
+                .unwrap_or_default();
+            let req_type = extract_html_input_value(&html, "RequestTypeId")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "1".to_string());
+            let invoker =
+                extract_html_input_value(&html, "InvokerSystemKey").unwrap_or_default();
+
+            let (img, cid) = self
+                .fetch_agah_captcha_internal(&authority, &mut cookies)
+                .await?;
+            self.set_pending_challenge(
+                &account.id,
+                PendingLoginChallenge::AgahOidc {
+                    authority,
+                    redirect_uri,
+                    code_verifier: cv,
+                    form_action: action_url,
+                    verification_token: rv_token,
+                    return_url: ret_url,
+                    request_type_id: req_type,
+                    invoker_system_key: invoker,
+                    cap_id: cid,
+                    otp_action: None,
+                    otp_field: None,
+                    cookies,
+                    created_at: Instant::now(),
+                },
+            );
+            return Err(BrokerError::CaptchaRequired {
+                captcha_image_base64: Some(img),
+                detail: if manual_cap.is_some() {
+                    "کد امنیتی قبلی منقضی شده است؛ لطفا کد جدید آگاه را وارد کنید".into()
+                } else {
+                    "لطفا کد امنیتی کارگزاری آگاه را وارد کنید".into()
+                },
+            });
+        };
+
+        let form = [
+            ("Username", account.username.as_str()),
+            ("Password", account.password.as_str()),
+            ("Captcha", cap.as_str()),
+            ("CapId", cap_id.as_str()),
+            ("InvokerSystemKey", invoker_system_key.as_str()),
+            ("ReturnUrl", return_url.as_str()),
+            ("RequestTypeId", request_type_id.as_str()),
+            ("__RequestVerificationToken", verification_token.as_str()),
+        ];
+
+        let mut req = self
+            .no_redirect_client
+            .post(&form_action)
+            .header("Origin", &authority)
+            .header("Referer", format!("{authority}/Account/Login"))
+            .form(&form);
+        if let Some(c) = Self::format_cookie_header(&cookies) {
+            req = req.header("Cookie", c);
+        }
+
+        let resp = req.send().await.map_err(|e| {
+            BrokerError::AuthFailed(format!("خطا در ارسال فرم ورود آگاه به {form_action}: {e}"))
+        })?;
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let loc = resp
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        Self::collect_set_cookies(resp.headers(), &mut cookies);
+
+        if status.is_redirection() {
+            let Some(loc_raw) = loc else {
+                return Err(BrokerError::Protocol("ریدایرکت بدون آدرس از صفحه ورود آگاه".into()));
+            };
+            let next_url = resolve_relative_url(&form_action, &loc_raw);
+            if let Some(code) = extract_query_param(&next_url, "code") {
+                let token = self
+                    .exchange_oidc_code(
+                        &authority,
+                        "tse_online_client_spa",
+                        &code,
+                        &redirect_uri,
+                        &code_verifier,
+                        &cookies,
+                    )
+                    .await?;
+                self.clear_pending_challenge(&account.id);
+                return Ok(SessionState {
+                    account_id: account.id.clone(),
+                    broker: self.kind,
+                    token,
+                    cookie_header: Self::format_cookie_header(&cookies),
+                    buying_power: account.buying_power,
+                    bourse_code: account.bourse_code.clone(),
+                    logged_in_at: Utc::now(),
+                    dry_run: false,
+                });
+            }
+
+            let (landed_url, html_opt, code_opt) = self
+                .follow_redirects_for_html_or_code(&next_url, &authority, &mut cookies)
+                .await?;
+            if let Some(code) = code_opt {
+                let token = self
+                    .exchange_oidc_code(
+                        &authority,
+                        "tse_online_client_spa",
+                        &code,
+                        &redirect_uri,
+                        &code_verifier,
+                        &cookies,
+                    )
+                    .await?;
+                self.clear_pending_challenge(&account.id);
+                return Ok(SessionState {
+                    account_id: account.id.clone(),
+                    broker: self.kind,
+                    token,
+                    cookie_header: Self::format_cookie_header(&cookies),
+                    buying_power: account.buying_power,
+                    bourse_code: account.bourse_code.clone(),
+                    logged_in_at: Utc::now(),
+                    dry_run: false,
+                });
+            }
+
+            let html = html_opt.unwrap_or_default();
+            let lower_landed = landed_url.to_ascii_lowercase();
+            if let Some(otp_field) = detect_otp_input_name(&html).or_else(|| {
+                (lower_landed.contains("otp")
+                    || lower_landed.contains("twofactor")
+                    || lower_landed.contains("verify")
+                    || lower_landed.contains("sms"))
+                .then(|| "Code".to_string())
+            }) {
+                let otp_action = extract_html_form_action(&html)
+                    .map(|a| resolve_relative_url(&landed_url, &a))
+                    .unwrap_or_else(|| landed_url.clone());
+                let otp_rv = extract_html_input_value(&html, "__RequestVerificationToken")
+                    .unwrap_or(verification_token);
+                let otp_ret =
+                    extract_html_input_value(&html, "ReturnUrl").unwrap_or(return_url);
+                self.set_pending_challenge(
+                    &account.id,
+                    PendingLoginChallenge::AgahOidc {
+                        authority,
+                        redirect_uri,
+                        code_verifier,
+                        form_action: otp_action.clone(),
+                        verification_token: otp_rv,
+                        return_url: otp_ret,
+                        request_type_id,
+                        invoker_system_key,
+                        cap_id,
+                        otp_action: Some(otp_action),
+                        otp_field: Some(otp_field),
+                        cookies,
+                        created_at: Instant::now(),
+                    },
+                );
+                return Err(BrokerError::OtpRequired {
+                    contact_point: "otp".into(),
+                    destination: None,
+                    detail: "کد تایید دو مرحله‌ای کارگزاری آگاه را وارد کنید".into(),
+                });
+            }
+
+            let (new_img, new_cid) = self
+                .fetch_agah_captcha_internal(&authority, &mut cookies)
+                .await?;
+            let next_rv = extract_html_input_value(&html, "__RequestVerificationToken")
+                .unwrap_or(verification_token);
+            self.set_pending_challenge(
+                &account.id,
+                PendingLoginChallenge::AgahOidc {
+                    authority,
+                    redirect_uri,
+                    code_verifier,
+                    form_action,
+                    verification_token: next_rv,
+                    return_url,
+                    request_type_id,
+                    invoker_system_key,
+                    cap_id: new_cid,
+                    otp_action: None,
+                    otp_field: None,
+                    cookies,
+                    created_at: Instant::now(),
+                },
+            );
+            return Err(BrokerError::CaptchaRequired {
+                captcha_image_base64: Some(new_img),
+                detail: extract_html_error_fa(&html).unwrap_or_else(|| {
+                    "کد امنیتی یا مشخصات ورود آگاه تایید نشد؛ لطفا دوباره تلاش کنید".into()
+                }),
+            });
+        }
+
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(BrokerError::AuthFailed(Self::format_http_diagnostic(
+                self.kind,
+                &form_action,
+                status,
+                ct.as_deref(),
+                &body,
+            )));
+        }
+
+        if let Some(otp_field) = detect_otp_input_name(&body) {
+            let otp_action = extract_html_form_action(&body)
+                .map(|a| resolve_relative_url(&form_action, &a))
+                .unwrap_or_else(|| form_action.clone());
+            let otp_rv = extract_html_input_value(&body, "__RequestVerificationToken")
+                .unwrap_or(verification_token);
+            let otp_ret = extract_html_input_value(&body, "ReturnUrl").unwrap_or(return_url);
+            self.set_pending_challenge(
+                &account.id,
+                PendingLoginChallenge::AgahOidc {
+                    authority,
+                    redirect_uri,
+                    code_verifier,
+                    form_action: otp_action.clone(),
+                    verification_token: otp_rv,
+                    return_url: otp_ret,
+                    request_type_id,
+                    invoker_system_key,
+                    cap_id,
+                    otp_action: Some(otp_action),
+                    otp_field: Some(otp_field),
+                    cookies,
+                    created_at: Instant::now(),
+                },
+            );
+            return Err(BrokerError::OtpRequired {
+                contact_point: "otp".into(),
+                destination: None,
+                detail: "کد تایید دو مرحله‌ای کارگزاری آگاه را وارد کنید".into(),
+            });
+        }
+
+        let (new_img, new_cid) = self
+            .fetch_agah_captcha_internal(&authority, &mut cookies)
+            .await?;
+        let next_rv = extract_html_input_value(&body, "__RequestVerificationToken")
+            .unwrap_or(verification_token);
+        self.set_pending_challenge(
+            &account.id,
+            PendingLoginChallenge::AgahOidc {
+                authority,
+                redirect_uri,
+                code_verifier,
+                form_action,
+                verification_token: next_rv,
+                return_url,
+                request_type_id,
+                invoker_system_key,
+                cap_id: new_cid,
+                otp_action: None,
+                otp_field: None,
+                cookies,
+                created_at: Instant::now(),
+            },
+        );
+        Err(BrokerError::CaptchaRequired {
+            captcha_image_base64: Some(new_img),
+            detail: extract_html_error_fa(&body).unwrap_or_else(|| {
+                "کد امنیتی یا اطلاعات ورود آگاه پذیرفته نشد؛ کد جدید را وارد کنید".into()
+            }),
+        })
+    }
+
+    async fn login_farabi_oidc(
+        &self,
+        account: &Account,
+        cfg: &BrokerEndpointConfig,
+        manual_captcha: Option<&str>,
+    ) -> Result<SessionState, BrokerError> {
+        let authority = Self::oidc_authority_for(cfg, "https://account.irfarabi.com");
+        let redirect_uri = Self::oidc_redirect_uri_for(
+            cfg,
+            "https://farabixo.irfarabi.com/auth/callback",
+            "/auth/callback",
+        );
+        let manual_cap = manual_captcha.map(str::trim).filter(|s| !s.is_empty());
+
+        let pending = self.get_pending_challenge(&account.id);
+        let ready = match (&manual_cap, pending) {
+            (
+                Some(cap),
+                Some(PendingLoginChallenge::FarabiOidc {
+                    authority: p_auth,
+                    code_verifier,
+                    return_url,
+                    captcha_id,
+                    cookies,
+                    ..
+                }),
+            ) if p_auth == authority => {
+                Some((cap.to_string(), code_verifier, return_url, captcha_id, cookies))
+            }
+            _ => None,
+        };
+
+        let Some((cap, code_verifier, return_url, captcha_id, mut cookies)) = ready else {
+            let (cv, cc, state) = generate_pkce_pair();
+            let mut cookies = Vec::new();
+            let mut auth_url = Url::parse(&Self::join_url(&authority, "/connect/authorize"))
+                .map_err(|e| BrokerError::Protocol(format!("آدرس OIDC فارابی نامعتبر: {e}")))?;
+            auth_url
+                .query_pairs_mut()
+                .append_pair("client_id", "farabixo-desktop")
+                .append_pair("redirect_uri", &redirect_uri)
+                .append_pair("response_type", "code")
+                .append_pair(
+                    "scope",
+                    "ime_api proto_api agent_api sad_api market_api fund_api tse_api base_api profile srvdsk_api tse_profile openid offline_access",
+                )
+                .append_pair("code_challenge", &cc)
+                .append_pair("code_challenge_method", "S256")
+                .append_pair("state", &state)
+                .append_pair("login_type", "password")
+                .append_pair("idp", "farabixo");
+
+            let resp = self
+                .no_redirect_client
+                .get(auth_url.as_str())
+                .send()
+                .await
+                .map_err(|e| {
+                    BrokerError::AuthFailed(format!("خطا در اتصال به فارابی ({auth_url}): {e}"))
+                })?;
+            let loc = resp
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            Self::collect_set_cookies(resp.headers(), &mut cookies);
+
+            if let Some(loc_raw) = loc.as_deref() {
+                let next_url = resolve_relative_url(auth_url.as_str(), loc_raw);
+                if let Some(code) = extract_query_param(&next_url, "code") {
+                    let token = self
+                        .exchange_oidc_code(
+                            &authority,
+                            "farabixo-desktop",
+                            &code,
+                            &redirect_uri,
+                            &cv,
+                            &cookies,
+                        )
+                        .await?;
+                    self.clear_pending_challenge(&account.id);
+                    return Ok(SessionState {
+                        account_id: account.id.clone(),
+                        broker: self.kind,
+                        token,
+                        cookie_header: Self::format_cookie_header(&cookies),
+                        buying_power: account.buying_power,
+                        bourse_code: account.bourse_code.clone(),
+                        logged_in_at: Utc::now(),
+                        dry_run: false,
+                    });
+                }
+            }
+
+            let return_url = loc
+                .as_deref()
+                .and_then(|l| extract_query_param(&resolve_relative_url(&authority, l), "ReturnUrl"))
+                .unwrap_or_else(|| {
+                    format!(
+                        "/connect/authorize/callback?client_id=farabixo-desktop&redirect_uri={}&response_type=code&code_challenge={cc}&code_challenge_method=S256&state={state}",
+                        redirect_uri
+                    )
+                });
+
+            let (img, cid) = self
+                .fetch_farabi_captcha_internal(&authority, &mut cookies)
+                .await?;
+            self.set_pending_challenge(
+                &account.id,
+                PendingLoginChallenge::FarabiOidc {
+                    authority,
+                    code_verifier: cv,
+                    return_url,
+                    captcha_id: cid,
+                    mfa_challenge: None,
+                    cookies,
+                    created_at: Instant::now(),
+                },
+            );
+            return Err(BrokerError::CaptchaRequired {
+                captcha_image_base64: Some(img),
+                detail: if manual_cap.is_some() {
+                    "کد امنیتی قبلی منقضی شده است؛ لطفا کد جدید فارابی را وارد کنید".into()
+                } else {
+                    "لطفا کد امنیتی کارگزاری فارابی را وارد کنید".into()
+                },
+            });
+        };
+
+        let login_url = Self::join_url(&authority, "/api/v1/identity/login-password");
+        let payload = json!({
+            "userName": account.username,
+            "password": account.password,
+            "captchaValue": cap,
+            "captchaId": captcha_id,
+            "returnUrl": return_url,
+            "rememberMe": false,
+        });
+        let mut req = self
+            .client
+            .post(&login_url)
+            .header("Origin", &authority)
+            .header("Referer", format!("{authority}/Account/Login"))
+            .json(&payload);
+        if let Some(c) = Self::format_cookie_header(&cookies) {
+            req = req.header("Cookie", c);
+        }
+
+        let resp = req.send().await.map_err(|e| {
+            BrokerError::AuthFailed(format!("خطا در ارسال ورود فارابی به {login_url}: {e}"))
+        })?;
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        Self::collect_set_cookies(resp.headers(), &mut cookies);
+        let body = resp.text().await.unwrap_or_default();
+
+        if !status.is_success() || Self::is_html_response(ct.as_deref(), &body) {
+            let parsed_err = serde_json::from_str::<Value>(&body).ok();
+            let err_msg = parsed_err
+                .as_ref()
+                .and_then(Self::extract_message)
+                .or_else(|| {
+                    parsed_err
+                        .as_ref()
+                        .and_then(|v| v.get("detail").and_then(|x| x.as_str()).map(str::to_string))
+                });
+            if let Some(msg) = err_msg {
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("captcha")
+                    || msg.contains("کپچا")
+                    || msg.contains("امنیتی")
+                {
+                    if let Ok((new_img, new_cid)) = self
+                        .fetch_farabi_captcha_internal(&authority, &mut cookies)
+                        .await
+                    {
+                        self.set_pending_challenge(
+                            &account.id,
+                            PendingLoginChallenge::FarabiOidc {
+                                authority,
+                                code_verifier,
+                                return_url,
+                                captcha_id: new_cid,
+                                mfa_challenge: None,
+                                cookies,
+                                created_at: Instant::now(),
+                            },
+                        );
+                        return Err(BrokerError::CaptchaRequired {
+                            captcha_image_base64: Some(new_img),
+                            detail: msg,
+                        });
+                    }
+                }
+                return Err(BrokerError::AuthFailed(format!(
+                    "{msg} (HTTP {} از {login_url})",
+                    status.as_u16()
+                )));
+            }
+            return Err(BrokerError::AuthFailed(Self::format_http_diagnostic(
+                self.kind,
+                &login_url,
+                status,
+                ct.as_deref(),
+                &body,
+            )));
+        }
+
+        let val: Value = serde_json::from_str(&body).map_err(|e| {
+            BrokerError::Protocol(format!(
+                "پاسخ غیرJSON ورود فارابی از {login_url}: {e} — {}",
+                Self::clean_excerpt(&body, 140)
+            ))
+        })?;
+        let root = val.get("result").unwrap_or(&val);
+        if root.get("blockLogin").and_then(|v| v.as_bool()) == Some(true) {
+            return Err(BrokerError::AuthFailed(
+                "ورود شما در سامانه فارابی مسدود یا نیازمند تکمیل سجام/احراز هویت است".into(),
+            ));
+        }
+
+        let mfa_challenge = root
+            .get("challenge")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let needs_mfa = root
+            .get("isMfa")
+            .or_else(|| root.get("needOtp"))
+            .or_else(|| root.get("requiresTwoFactor"))
+            .or_else(|| root.get("requireOtp"))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+            || root
+                .get("nextStep")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| {
+                    let sl = s.to_ascii_lowercase();
+                    sl.contains("otp") || sl.contains("mfa") || sl.contains("two")
+                });
+
+        if needs_mfa {
+            let challenge_val = mfa_challenge.unwrap_or_default();
+            self.set_pending_challenge(
+                &account.id,
+                PendingLoginChallenge::FarabiOidc {
+                    authority,
+                    code_verifier,
+                    return_url,
+                    captcha_id,
+                    mfa_challenge: Some(challenge_val),
+                    cookies,
+                    created_at: Instant::now(),
+                },
+            );
+            return Err(BrokerError::OtpRequired {
+                contact_point: "mfa_otp".into(),
+                destination: root
+                    .get("mobileNumber")
+                    .or_else(|| root.get("phoneNumber"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                detail: "کد تایید دو مرحله‌ای (OTP) کارگزاری فارابی را وارد کنید".into(),
+            });
+        }
+
+        let effective_ret = root
+            .get("returnUrl")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&return_url);
+        let callback_start = resolve_relative_url(&authority, effective_ret);
+        let (_, _, code_opt) = self
+            .follow_redirects_for_html_or_code(&callback_start, &authority, &mut cookies)
+            .await?;
+        let code = code_opt.ok_or_else(|| {
+            BrokerError::AuthFailed(format!(
+                "کد مجوز OIDC پس از ورود فارابی در مسیر {callback_start} دریافت نشد"
+            ))
+        })?;
+
+        let token = self
+            .exchange_oidc_code(
+                &authority,
+                "farabixo-desktop",
+                &code,
+                &redirect_uri,
+                &code_verifier,
+                &cookies,
+            )
+            .await?;
+        self.clear_pending_challenge(&account.id);
+        Ok(SessionState {
+            account_id: account.id.clone(),
+            broker: self.kind,
+            token,
+            cookie_header: Self::format_cookie_header(&cookies),
+            buying_power: account.buying_power,
+            bourse_code: account.bourse_code.clone(),
+            logged_in_at: Utc::now(),
+            dry_run: false,
+        })
+    }
+
+    async fn login_nahayat(
+        &self,
+        account: &Account,
+        cfg: &BrokerEndpointConfig,
+    ) -> Result<SessionState, BrokerError> {
+        let base = Self::custom_non_default(cfg.api_base_url.as_deref(), cfg.broker.default_api_base_url())
+            .or_else(|| {
+                Self::custom_non_default(Some(cfg.base_url.as_str()), cfg.broker.default_base_url())
+            })
+            .unwrap_or_else(|| "https://www.nahayatnegar.com".to_string());
+        let auth_url = Self::join_url(&base, "/online/v2/api/auth");
+        let mut cookies = Vec::new();
+        let form = [
+            ("username", account.username.as_str()),
+            ("password", account.password.as_str()),
+        ];
+
+        let mut req = self
+            .client
+            .post(&auth_url)
+            .header("Origin", "https://neotrader.nahayatnegar.com")
+            .header("Referer", "https://neotrader.nahayatnegar.com/")
+            .form(&form);
+        if let Some(c) = Self::format_cookie_header(&cookies) {
+            req = req.header("Cookie", c);
+        }
+
+        let resp = req.send().await.map_err(|e| {
+            BrokerError::AuthFailed(format!("خطا در اتصال به احراز هویت نهایت‌نگر ({auth_url}): {e}"))
+        })?;
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        Self::collect_set_cookies(resp.headers(), &mut cookies);
+        let body = resp.text().await.unwrap_or_default();
+
+        if status == StatusCode::NO_CONTENT {
+            self.clear_pending_challenge(&account.id);
+            return Ok(SessionState {
+                account_id: account.id.clone(),
+                broker: self.kind,
+                token: String::new(),
+                cookie_header: Self::format_cookie_header(&cookies),
+                buying_power: account.buying_power,
+                bourse_code: account.bourse_code.clone(),
+                logged_in_at: Utc::now(),
+                dry_run: false,
+            });
+        }
+
+        if !status.is_success() || Self::is_html_response(ct.as_deref(), &body) {
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                if let Some(detail) = v
+                    .get("detail")
+                    .or_else(|| v.get("message"))
+                    .or_else(|| v.get("title"))
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Err(BrokerError::AuthFailed(format!(
+                        "{detail} (HTTP {} از {auth_url})",
+                        status.as_u16()
+                    )));
+                }
+            }
+            return Err(BrokerError::AuthFailed(Self::format_http_diagnostic(
+                self.kind,
+                &auth_url,
+                status,
+                ct.as_deref(),
+                &body,
+            )));
+        }
+
+        let parsed = serde_json::from_str::<Value>(&body).ok();
+        let needs_otp = parsed.as_ref().is_some_and(|v| {
+            v.get("needConfirm")
+                .or_else(|| v.get("requireOtp"))
+                .or_else(|| v.get("otpRequired"))
+                .or_else(|| v.get("confirmRequired"))
+                .or_else(|| v.get("twoFactor"))
+                .and_then(|x| x.as_bool())
+                == Some(true)
+                || v.get("state")
+                    .or_else(|| v.get("step"))
+                    .and_then(|x| x.as_str())
+                    .is_some_and(|s| {
+                        let sl = s.to_ascii_lowercase();
+                        sl.contains("confirm") || sl.contains("otp") || sl.contains("pin")
+                    })
+        });
+
+        if needs_otp {
+            self.set_pending_challenge(
+                &account.id,
+                PendingLoginChallenge::Nahayat {
+                    auth_url,
+                    cookies,
+                    created_at: Instant::now(),
+                },
+            );
+            return Err(BrokerError::OtpRequired {
+                contact_point: "confirm".into(),
+                destination: parsed
+                    .as_ref()
+                    .and_then(|v| v.get("mobile").or_else(|| v.get("phoneNumber")))
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string),
+                detail: "کد تایید پیامکی کارگزاری نهایت‌نگر را وارد کنید".into(),
+            });
+        }
+
+        let token = parsed
+            .as_ref()
+            .and_then(|v| {
+                v.get("token")
+                    .or_else(|| v.get("access_token"))
+                    .or_else(|| v.get("accessToken"))
+                    .and_then(|x| x.as_str())
+            })
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+
+        if token.is_empty() && cookies.is_empty() {
+            return Err(BrokerError::AuthFailed(format!(
+                "توکن یا کوکی نشست از {auth_url} دریافت نشد — {}",
+                Self::clean_excerpt(&body, 140)
+            )));
+        }
+
+        self.clear_pending_challenge(&account.id);
+        Ok(SessionState {
+            account_id: account.id.clone(),
+            broker: self.kind,
+            token,
+            cookie_header: Self::format_cookie_header(&cookies),
+            buying_power: account.buying_power,
+            bourse_code: account.bourse_code.clone(),
+            logged_in_at: Utc::now(),
+            dry_run: false,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_oidc_form_otp(
+        &self,
+        account: &Account,
+        broker_label_fa: &str,
+        client_id: &str,
+        authority: String,
+        redirect_uri: String,
+        code_verifier: String,
+        action: String,
+        field: String,
+        verification_token: String,
+        return_url: String,
+        otp_trimmed: &str,
+        mut cookies: Vec<(String, String)>,
+    ) -> Result<SessionState, BrokerError> {
+        let mut form: Vec<(String, String)> = vec![
+            (field, otp_trimmed.to_string()),
+            ("__RequestVerificationToken".into(), verification_token),
+        ];
+        if !return_url.is_empty() {
+            form.push(("ReturnUrl".into(), return_url));
+        }
+        let mut req = self
+            .no_redirect_client
+            .post(&action)
+            .header("Origin", &authority)
+            .header("Referer", &action)
+            .form(&form);
+        if let Some(c) = Self::format_cookie_header(&cookies) {
+            req = req.header("Cookie", c);
+        }
+        let resp = req.send().await.map_err(|e| {
+            BrokerError::AuthFailed(format!(
+                "خطا در ارسال کد تایید {broker_label_fa} به {action}: {e}"
+            ))
+        })?;
+        let status = resp.status();
+        let loc = resp
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        Self::collect_set_cookies(resp.headers(), &mut cookies);
+        if status.is_redirection() {
+            if let Some(loc_raw) = loc {
+                let next = resolve_relative_url(&action, &loc_raw);
+                let code = if let Some(c) = extract_query_param(&next, "code") {
+                    c
+                } else {
+                    let (_, _, code_opt) = self
+                        .follow_redirects_for_html_or_code(&next, &authority, &mut cookies)
+                        .await?;
+                    code_opt.ok_or_else(|| {
+                        BrokerError::AuthFailed(format!(
+                            "کد مجوز OIDC پس از تایید OTP {broker_label_fa} دریافت نشد"
+                        ))
+                    })?
+                };
+                let token = self
+                    .exchange_oidc_code(
+                        &authority,
+                        client_id,
+                        &code,
+                        &redirect_uri,
+                        &code_verifier,
+                        &cookies,
+                    )
+                    .await?;
+                self.clear_pending_challenge(&account.id);
+                return Ok(SessionState {
+                    account_id: account.id.clone(),
+                    broker: self.kind,
+                    token,
+                    cookie_header: Self::format_cookie_header(&cookies),
+                    buying_power: account.buying_power,
+                    bourse_code: account.bourse_code.clone(),
+                    logged_in_at: Utc::now(),
+                    dry_run: false,
+                });
+            }
+        }
+        let body = resp.text().await.unwrap_or_default();
+        Err(BrokerError::AuthFailed(
+            extract_html_error_fa(&body).unwrap_or_else(|| {
+                format!("کد تایید دو مرحله‌ای {broker_label_fa} پذیرفته نشد ({action})")
+            }),
+        ))
     }
 }
 
@@ -1342,8 +3286,27 @@ impl BrokerAdapter for HttpBrokerAdapter {
             });
         }
 
-        if cfg.protocol == BrokerProtocol::TadbirOnlinePlus {
-            return self.login_tadbir(account, &cfg, manual_captcha).await;
+        match cfg.protocol {
+            BrokerProtocol::TadbirOnlinePlus => {
+                return self.login_tadbir(account, &cfg, manual_captcha).await;
+            }
+            BrokerProtocol::MofidEasyTrader => {
+                return self.login_mofid_oidc(account, &cfg, manual_captcha).await;
+            }
+            BrokerProtocol::AgahAsa => {
+                return self.login_agah_oidc(account, &cfg, manual_captcha).await;
+            }
+            _ => {}
+        }
+
+        match self.kind {
+            BrokerKind::FarabiHelium => {
+                return self.login_farabi_oidc(account, &cfg, manual_captcha).await;
+            }
+            BrokerKind::NahayatNeoTrader | BrokerKind::NahayatNahaRokh => {
+                return self.login_nahayat(account, &cfg).await;
+            }
+            _ => {}
         }
 
         let api_base = Self::effective_api_base(&cfg)?;
@@ -1372,6 +3335,14 @@ impl BrokerAdapter for HttpBrokerAdapter {
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let header_token = resp
+            .headers()
+            .get(header::AUTHORIZATION)
+            .or_else(|| resp.headers().get("x-auth-token"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_string);
         let mut cookies = Vec::new();
         Self::collect_set_cookies(resp.headers(), &mut cookies);
@@ -1408,13 +3379,16 @@ impl BrokerAdapter for HttpBrokerAdapter {
         let token = parsed
             .token
             .or(parsed.access_token)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                BrokerError::AuthFailed(format!(
-                    "توکن نشست در پاسخ {url} یافت نشد — {}",
-                    self.kind.auth_notes_fa()
-                ))
-            })?;
+            .or(header_token)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        if token.is_empty() && cookies.is_empty() {
+            return Err(BrokerError::AuthFailed(format!(
+                "توکن نشست در پاسخ {url} یافت نشد — {}",
+                self.kind.auth_notes_fa()
+            )));
+        }
 
         Ok(SessionState {
             account_id: account.id.clone(),
@@ -1430,31 +3404,187 @@ impl BrokerAdapter for HttpBrokerAdapter {
 
     async fn fetch_captcha(&self, account_id: &str) -> Result<CaptchaChallenge, BrokerError> {
         let cfg = self.config();
-        if cfg.protocol != BrokerProtocol::TadbirOnlinePlus {
-            return Err(BrokerError::UnsupportedBroker);
+        let pending = self.get_pending_challenge(account_id);
+
+        if cfg.protocol == BrokerProtocol::TadbirOnlinePlus {
+            let api_base = Self::effective_api_base(&cfg)?;
+            let mut cookies = pending
+                .as_ref()
+                .map(PendingLoginChallenge::cookies_cloned)
+                .unwrap_or_default();
+            let (img, ck) = self
+                .fetch_tadbir_captcha_internal(&api_base, &cfg, &mut cookies)
+                .await?;
+            self.set_pending_challenge(
+                account_id,
+                PendingLoginChallenge::Tadbir {
+                    captcha_key: Some(ck),
+                    otp_guid: None,
+                    contact_point: None,
+                    cookies,
+                    created_at: Instant::now(),
+                },
+            );
+            return Ok(CaptchaChallenge {
+                captcha_image_base64: img,
+                detail: "کد امنیتی جدید از کارگزاری دریافت شد".into(),
+            });
         }
-        let api_base = Self::effective_api_base(&cfg)?;
-        let mut cookies = self
-            .get_pending_challenge(account_id)
-            .map(|p| p.cookies)
-            .unwrap_or_default();
-        let (img, ck) = self
-            .fetch_tadbir_captcha_internal(&api_base, &cfg, &mut cookies)
-            .await?;
-        self.set_pending_challenge(
-            account_id,
-            PendingTadbirChallenge {
-                captcha_key: Some(ck),
-                otp_guid: None,
-                contact_point: None,
-                cookies,
-                created_at: Instant::now(),
-            },
-        );
-        Ok(CaptchaChallenge {
-            captcha_image_base64: img,
-            detail: "کد امنیتی جدید از کارگزاری دریافت شد".into(),
-        })
+
+        if cfg.protocol == BrokerProtocol::AgahAsa {
+            if let Some(PendingLoginChallenge::AgahOidc {
+                authority,
+                redirect_uri,
+                code_verifier,
+                form_action,
+                verification_token,
+                return_url,
+                request_type_id,
+                invoker_system_key,
+                mut cookies,
+                ..
+            }) = pending
+            {
+                let (img, cid) = self
+                    .fetch_agah_captcha_internal(&authority, &mut cookies)
+                    .await?;
+                self.set_pending_challenge(
+                    account_id,
+                    PendingLoginChallenge::AgahOidc {
+                        authority,
+                        redirect_uri,
+                        code_verifier,
+                        form_action,
+                        verification_token,
+                        return_url,
+                        request_type_id,
+                        invoker_system_key,
+                        cap_id: cid,
+                        otp_action: None,
+                        otp_field: None,
+                        cookies,
+                        created_at: Instant::now(),
+                    },
+                );
+                return Ok(CaptchaChallenge {
+                    captcha_image_base64: img,
+                    detail: "کد امنیتی جدید کارگزاری آگاه دریافت شد".into(),
+                });
+            }
+            let dummy = Account::new(
+                "captcha".into(),
+                String::new(),
+                self.kind,
+                "captcha".into(),
+                "captcha".into(),
+            );
+            let mut acc = dummy;
+            acc.id = account_id.to_string();
+            return match self.login_agah_oidc(&acc, &cfg, None).await {
+                Err(BrokerError::CaptchaRequired {
+                    captcha_image_base64: Some(img),
+                    detail,
+                }) => Ok(CaptchaChallenge {
+                    captcha_image_base64: img,
+                    detail,
+                }),
+                Err(e) => Err(e),
+                Ok(_) => Err(BrokerError::Protocol("کپچا دریافت نشد".into())),
+            };
+        }
+
+        if self.kind == BrokerKind::FarabiHelium {
+            if let Some(PendingLoginChallenge::FarabiOidc {
+                authority,
+                code_verifier,
+                return_url,
+                mut cookies,
+                ..
+            }) = pending
+            {
+                let (img, cid) = self
+                    .fetch_farabi_captcha_internal(&authority, &mut cookies)
+                    .await?;
+                self.set_pending_challenge(
+                    account_id,
+                    PendingLoginChallenge::FarabiOidc {
+                        authority,
+                        code_verifier,
+                        return_url,
+                        captcha_id: cid,
+                        mfa_challenge: None,
+                        cookies,
+                        created_at: Instant::now(),
+                    },
+                );
+                return Ok(CaptchaChallenge {
+                    captcha_image_base64: img,
+                    detail: "کد امنیتی جدید کارگزاری فارابی دریافت شد".into(),
+                });
+            }
+            let mut acc = Account::new(
+                "captcha".into(),
+                String::new(),
+                self.kind,
+                "captcha".into(),
+                "captcha".into(),
+            );
+            acc.id = account_id.to_string();
+            return match self.login_farabi_oidc(&acc, &cfg, None).await {
+                Err(BrokerError::CaptchaRequired {
+                    captcha_image_base64: Some(img),
+                    detail,
+                }) => Ok(CaptchaChallenge {
+                    captcha_image_base64: img,
+                    detail,
+                }),
+                Err(e) => Err(e),
+                Ok(_) => Err(BrokerError::Protocol("کپچا دریافت نشد".into())),
+            };
+        }
+
+        if cfg.protocol == BrokerProtocol::MofidEasyTrader {
+            if let Some(PendingLoginChallenge::MofidOidc {
+                authority,
+                redirect_uri,
+                code_verifier,
+                form_action,
+                verification_token,
+                return_url,
+                captcha_image_url: Some(img_url),
+                captcha_field,
+                mut cookies,
+                ..
+            }) = pending
+            {
+                let img = self
+                    .fetch_image_base64(&img_url, &form_action, &mut cookies)
+                    .await?;
+                self.set_pending_challenge(
+                    account_id,
+                    PendingLoginChallenge::MofidOidc {
+                        authority,
+                        redirect_uri,
+                        code_verifier,
+                        form_action,
+                        verification_token,
+                        return_url,
+                        captcha_image_url: Some(img_url),
+                        captcha_field,
+                        otp_action: None,
+                        otp_field: None,
+                        cookies,
+                        created_at: Instant::now(),
+                    },
+                );
+                return Ok(CaptchaChallenge {
+                    captcha_image_base64: img,
+                    detail: "کد امنیتی جدید کارگزاری مفید دریافت شد".into(),
+                });
+            }
+        }
+
+        Err(BrokerError::UnsupportedBroker)
     }
 
     async fn submit_otp(
@@ -1463,9 +3593,6 @@ impl BrokerAdapter for HttpBrokerAdapter {
         otp_code: &str,
     ) -> Result<SessionState, BrokerError> {
         let cfg = self.config();
-        if cfg.protocol != BrokerProtocol::TadbirOnlinePlus {
-            return Err(BrokerError::UnsupportedBroker);
-        }
         let otp_trimmed = otp_code.trim();
         if otp_trimmed.is_empty() {
             return Err(BrokerError::AuthFailed("کد تایید (OTP) خالی است".into()));
@@ -1475,90 +3602,299 @@ impl BrokerAdapter for HttpBrokerAdapter {
                 "نشست کد تایید یافت نشد یا منقضی شده است؛ لطفا دوباره وارد شوید".into(),
             )
         })?;
-        let otp_guid = pending.otp_guid.clone().ok_or_else(|| {
-            BrokerError::AuthFailed("شناسه OtpGuid یافت نشد؛ لطفا دوباره وارد شوید".into())
-        })?;
 
-        let api_base = Self::effective_api_base(&cfg)?;
-        let web_base = Self::effective_web_login_base(&cfg)?;
-        let otp_url = Self::join_url(&api_base, Self::effective_tadbir_otp_path(&cfg));
-        let contact_point = pending
-            .contact_point
-            .clone()
-            .unwrap_or_else(|| "activesms".to_string());
-        let mut cookies = pending.cookies.clone();
+        match pending {
+            PendingLoginChallenge::Tadbir {
+                captcha_key,
+                otp_guid,
+                contact_point,
+                mut cookies,
+                ..
+            } => {
+                let otp_guid = otp_guid.ok_or_else(|| {
+                    BrokerError::AuthFailed("شناسه OtpGuid یافت نشد؛ لطفا دوباره وارد شوید".into())
+                })?;
+                let api_base = Self::effective_api_base(&cfg)?;
+                let web_base = Self::effective_web_login_base(&cfg)?;
+                let otp_url = Self::join_url(&api_base, Self::effective_tadbir_otp_path(&cfg));
+                let contact_point = contact_point.unwrap_or_else(|| "activesms".to_string());
 
-        let payload = json!({
-            "UserName": account.username,
-            "Password": account.password,
-            "OtpValue": otp_trimmed,
-            "ContactPoint": contact_point,
-            "OtpGuid": otp_guid,
-            "Captcha": "",
-            "CaptchaKey": pending.captcha_key.clone().unwrap_or_default(),
-        });
+                let payload = json!({
+                    "UserName": account.username,
+                    "Password": account.password,
+                    "OtpValue": otp_trimmed,
+                    "ContactPoint": contact_point,
+                    "OtpGuid": otp_guid,
+                    "Captcha": "",
+                    "CaptchaKey": captcha_key.unwrap_or_default(),
+                });
 
-        let mut req = self
-            .client
-            .post(&otp_url)
-            .header("Origin", &api_base)
-            .header("Referer", format!("{api_base}/"))
-            .header("X-Requested-With", "XMLHttpRequest")
-            .json(&payload);
-        if let Some(cookie_str) = Self::format_cookie_header(&cookies) {
-            req = req.header("Cookie", cookie_str);
+                let mut req = self
+                    .client
+                    .post(&otp_url)
+                    .header("Origin", &api_base)
+                    .header("Referer", format!("{api_base}/"))
+                    .header("X-Requested-With", "XMLHttpRequest")
+                    .json(&payload);
+                if let Some(cookie_str) = Self::format_cookie_header(&cookies) {
+                    req = req.header("Cookie", cookie_str);
+                }
+
+                let resp = req.send().await.map_err(|err| {
+                    BrokerError::AuthFailed(format!("خطا در ارسال کد تایید به {otp_url}: {err}"))
+                })?;
+                let status = resp.status();
+                let ct = resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                Self::collect_set_cookies(resp.headers(), &mut cookies);
+                let body = resp.text().await.unwrap_or_default();
+
+                if !status.is_success() || Self::is_html_response(ct.as_deref(), &body) {
+                    return Err(BrokerError::AuthFailed(Self::format_http_diagnostic(
+                        self.kind,
+                        &otp_url,
+                        status,
+                        ct.as_deref(),
+                        &body,
+                    )));
+                }
+
+                let env: TadbirEnvelope<TadbirLoginData> =
+                    serde_json::from_str(&body).map_err(|e| {
+                        BrokerError::Protocol(format!(
+                            "پاسخ غیرJSON در تایید OTP از {otp_url}: {e} — {}",
+                            Self::clean_excerpt(&body, 140)
+                        ))
+                    })?;
+
+                if env.is_successful == Some(false) || env.data.is_none() {
+                    return Err(BrokerError::AuthFailed(
+                        env.message_desc
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "کد تایید دو مرحله‌ای نامعتبر است".into()),
+                    ));
+                }
+
+                let data = env.data.expect("checked above");
+                let token = data
+                    .token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        BrokerError::AuthFailed("توکن نشست پس از تایید OTP دریافت نشد".into())
+                    })?
+                    .to_string();
+
+                self.complete_tadbir_set_cookie(&web_base, &cfg, account, &data, &token, &mut cookies)
+                    .await
+            }
+            PendingLoginChallenge::MofidOidc {
+                authority,
+                redirect_uri,
+                code_verifier,
+                form_action,
+                verification_token,
+                return_url,
+                otp_action,
+                otp_field,
+                cookies,
+                ..
+            } => {
+                self.submit_oidc_form_otp(
+                    account,
+                    "مفید",
+                    "easy_pkce",
+                    authority,
+                    redirect_uri,
+                    code_verifier,
+                    otp_action.unwrap_or(form_action),
+                    otp_field.unwrap_or_else(|| "Code".into()),
+                    verification_token,
+                    return_url,
+                    otp_trimmed,
+                    cookies,
+                )
+                .await
+            }
+            PendingLoginChallenge::AgahOidc {
+                authority,
+                redirect_uri,
+                code_verifier,
+                form_action,
+                verification_token,
+                return_url,
+                otp_action,
+                otp_field,
+                cookies,
+                ..
+            } => {
+                self.submit_oidc_form_otp(
+                    account,
+                    "آگاه",
+                    "tse_online_client_spa",
+                    authority,
+                    redirect_uri,
+                    code_verifier,
+                    otp_action.unwrap_or(form_action),
+                    otp_field.unwrap_or_else(|| "Code".into()),
+                    verification_token,
+                    return_url,
+                    otp_trimmed,
+                    cookies,
+                )
+                .await
+            }
+            PendingLoginChallenge::FarabiOidc {
+                authority,
+                code_verifier,
+                return_url,
+                mfa_challenge,
+                mut cookies,
+                ..
+            } => {
+                let otp_url = Self::join_url(&authority, "/api/v1/identity/login/mfa/otp");
+                let redirect_uri = Self::oidc_redirect_uri_for(
+                    &cfg,
+                    "https://farabixo.irfarabi.com/auth/callback",
+                    "/auth/callback",
+                );
+                let payload = json!({
+                    "challenge": mfa_challenge.unwrap_or_default(),
+                    "otp": otp_trimmed,
+                    "returnUrl": return_url,
+                });
+                let mut req = self
+                    .client
+                    .post(&otp_url)
+                    .header("Origin", &authority)
+                    .header("Referer", format!("{authority}/Account/Login"))
+                    .json(&payload);
+                if let Some(c) = Self::format_cookie_header(&cookies) {
+                    req = req.header("Cookie", c);
+                }
+                let resp = req.send().await.map_err(|e| {
+                    BrokerError::AuthFailed(format!("خطا در ارسال OTP فارابی به {otp_url}: {e}"))
+                })?;
+                let status = resp.status();
+                let ct = resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                Self::collect_set_cookies(resp.headers(), &mut cookies);
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() || Self::is_html_response(ct.as_deref(), &body) {
+                    return Err(BrokerError::AuthFailed(Self::format_http_diagnostic(
+                        self.kind,
+                        &otp_url,
+                        status,
+                        ct.as_deref(),
+                        &body,
+                    )));
+                }
+                let val: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let eff_ret = val
+                    .get("result")
+                    .unwrap_or(&val)
+                    .get("returnUrl")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&return_url);
+                let callback_start = resolve_relative_url(&authority, eff_ret);
+                let (_, _, code_opt) = self
+                    .follow_redirects_for_html_or_code(&callback_start, &authority, &mut cookies)
+                    .await?;
+                let code = code_opt.ok_or_else(|| {
+                    BrokerError::AuthFailed("کد مجوز OIDC پس از OTP فارابی دریافت نشد".into())
+                })?;
+                let token = self
+                    .exchange_oidc_code(
+                        &authority,
+                        "farabixo-desktop",
+                        &code,
+                        &redirect_uri,
+                        &code_verifier,
+                        &cookies,
+                    )
+                    .await?;
+                self.clear_pending_challenge(&account.id);
+                Ok(SessionState {
+                    account_id: account.id.clone(),
+                    broker: self.kind,
+                    token,
+                    cookie_header: Self::format_cookie_header(&cookies),
+                    buying_power: account.buying_power,
+                    bourse_code: account.bourse_code.clone(),
+                    logged_in_at: Utc::now(),
+                    dry_run: false,
+                })
+            }
+            PendingLoginChallenge::Nahayat {
+                auth_url,
+                mut cookies,
+                ..
+            } => {
+                let confirm_url = format!("{}/confirm", auth_url.trim_end_matches('/'));
+                let mut req = self
+                    .client
+                    .post(&confirm_url)
+                    .header("Origin", "https://neotrader.nahayatnegar.com")
+                    .header("Referer", "https://neotrader.nahayatnegar.com/")
+                    .form(&[("code", otp_trimmed)]);
+                if let Some(c) = Self::format_cookie_header(&cookies) {
+                    req = req.header("Cookie", c);
+                }
+                let resp = req.send().await.map_err(|e| {
+                    BrokerError::AuthFailed(format!(
+                        "خطا در ارسال کد تایید نهایت‌نگر به {confirm_url}: {e}"
+                    ))
+                })?;
+                let status = resp.status();
+                let ct = resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                Self::collect_set_cookies(resp.headers(), &mut cookies);
+                let body = resp.text().await.unwrap_or_default();
+                if status != StatusCode::NO_CONTENT
+                    && (!status.is_success() || Self::is_html_response(ct.as_deref(), &body))
+                {
+                    return Err(BrokerError::AuthFailed(Self::format_http_diagnostic(
+                        self.kind,
+                        &confirm_url,
+                        status,
+                        ct.as_deref(),
+                        &body,
+                    )));
+                }
+                let token = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("token")
+                            .or_else(|| v.get("access_token"))
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
+                self.clear_pending_challenge(&account.id);
+                Ok(SessionState {
+                    account_id: account.id.clone(),
+                    broker: self.kind,
+                    token,
+                    cookie_header: Self::format_cookie_header(&cookies),
+                    buying_power: account.buying_power,
+                    bourse_code: account.bourse_code.clone(),
+                    logged_in_at: Utc::now(),
+                    dry_run: false,
+                })
+            }
         }
-
-        let resp = req.send().await.map_err(|err| {
-            BrokerError::AuthFailed(format!("خطا در ارسال کد تایید به {otp_url}: {err}"))
-        })?;
-        let status = resp.status();
-        let ct = resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        Self::collect_set_cookies(resp.headers(), &mut cookies);
-        let body = resp.text().await.unwrap_or_default();
-
-        if !status.is_success() || Self::is_html_response(ct.as_deref(), &body) {
-            return Err(BrokerError::AuthFailed(Self::format_http_diagnostic(
-                self.kind,
-                &otp_url,
-                status,
-                ct.as_deref(),
-                &body,
-            )));
-        }
-
-        let env: TadbirEnvelope<TadbirLoginData> = serde_json::from_str(&body).map_err(|e| {
-            BrokerError::Protocol(format!(
-                "پاسخ غیرJSON در تایید OTP از {otp_url}: {e} — {}",
-                Self::clean_excerpt(&body, 140)
-            ))
-        })?;
-
-        if env.is_successful == Some(false) || env.data.is_none() {
-            return Err(BrokerError::AuthFailed(
-                env.message_desc
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "کد تایید دو مرحله‌ای نامعتبر است".into()),
-            ));
-        }
-
-        let data = env.data.expect("checked above");
-        let token = data
-            .token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                BrokerError::AuthFailed("توکن نشست پس از تایید OTP دریافت نشد".into())
-            })?
-            .to_string();
-
-        self.complete_tadbir_set_cookie(&web_base, &cfg, account, &data, &token, &mut cookies)
-            .await
     }
 
     async fn fetch_buying_power(&self, session: &SessionState) -> Result<i64, BrokerError> {
@@ -2130,6 +4466,7 @@ mod tests {
                     });
                     let reason = match resp.status {
                         200 => "OK",
+                        204 => "No Content",
                         302 => "Found",
                         401 => "Unauthorized",
                         403 => "Forbidden",
@@ -2555,19 +4892,51 @@ mod tests {
 
     #[tokio::test]
     async fn test_oidc_spa_custom_url_and_omex_persian_diagnostics() {
-        let (base_url, handle) = spawn_mock_server(move |req| match req.path.as_str() {
-            "/mofid/login" => MockHttpResp::html(405, "<html><title>405 Method Not Allowed</title></html>"),
-            "/agah/login" => MockHttpResp::html(403, "<html><body>Forbidden</body></html>"),
-            "/farabi/login" => MockHttpResp::html(200, "<!doctype html><html><title>Farabixo SPA</title></html>"),
-            "/exir/login" => MockHttpResp::text(404, "Not Found"),
-            _ => MockHttpResp::text(404, "not found"),
+        let (base_url, handle) = spawn_mock_server(move |req| {
+            let path_only = req.path.split('?').next().unwrap_or("");
+            match path_only {
+                "/connect/authorize" => {
+                    MockHttpResp::html(503, "<html><title>503 Maintenance</title></html>")
+                }
+                "/bidar/login" => {
+                    MockHttpResp::html(403, "<html><body>Forbidden SPA</body></html>")
+                }
+                "/bidar/spa" => {
+                    MockHttpResp::html(200, "<!doctype html><html><title>Bidar SPA</title></html>")
+                }
+                "/exir/login" => MockHttpResp::text(404, "Not Found"),
+                _ => MockHttpResp::text(404, "not found"),
+            }
         })
         .await;
 
-        for (kind, path, expected_status, expect_sso_hint) in [
-            (BrokerKind::MofidEasyTrader, "/mofid/login", "405", true),
-            (BrokerKind::AgahWeb, "/agah/login", "403", true),
-            (BrokerKind::FarabiHelium, "/farabi/login", "200", true),
+        // Direct OIDC brokers report clear Persian HTTP/URL diagnostics if /connect/authorize fails
+        for kind in [
+            BrokerKind::MofidEasyTrader,
+            BrokerKind::AgahWeb,
+            BrokerKind::FarabiHelium,
+        ] {
+            let mut cfg = BrokerEndpointConfig::default_for(kind);
+            cfg.dry_run = false;
+            cfg.web_login_url = Some(base_url.clone());
+            let adapter = HttpBrokerAdapter::new(cfg);
+            let acc = Account::new("t".into(), "c".into(), kind, "u".into(), "p".into());
+            let err = adapter.login(&acc, None).await.unwrap_err().to_string();
+            assert!(!err.contains("<html>"), "raw HTML leaked in: {err}");
+            assert!(
+                err.contains(&base_url),
+                "missing URL in OIDC error: {err}"
+            );
+            assert!(
+                err.contains("503") || err.contains("404"),
+                "missing HTTP status in OIDC error: {err}"
+            );
+        }
+
+        // SPA fallback (Bidar) & custom portal (Exir) diagnostics include status, URL & guidance
+        for (kind, path, expected_status, expect_spa_hint) in [
+            (BrokerKind::BidarTrader, "/bidar/login", "403", true),
+            (BrokerKind::BidarTrader, "/bidar/spa", "200", true),
             (BrokerKind::ExirWeb, "/exir/login", "404", false),
         ] {
             let mut cfg = BrokerEndpointConfig::default_for(kind);
@@ -2580,12 +4949,9 @@ mod tests {
             assert!(err.contains(expected_status), "missing status in: {err}");
             assert!(err.contains(&base_url), "missing URL in: {err}");
             assert!(!err.contains("<html>"), "raw HTML leaked in: {err}");
-            assert!(
-                err.contains("ورود واقعی (مرورگر)"),
-                "missing browser login hint in: {err}"
-            );
-            if expect_sso_hint {
-                assert!(err.contains("OIDC/SPA"), "missing OIDC/SPA hint in: {err}");
+            if expect_spa_hint {
+                assert!(err.contains("SPA"), "missing SPA hint in: {err}");
+                assert!(err.contains("مرورگر"), "missing browser fallback hint in: {err}");
             } else {
                 assert!(err.contains("پرتال"), "missing custom portal hint in: {err}");
             }
@@ -3101,6 +5467,496 @@ mod tests {
             );
         }
         assert_eq!(hit_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        handle.abort();
+    }
+
+    fn parse_form_urlencoded(body: &str) -> HashMap<String, String> {
+        Url::parse(&format!("https://placeholder.local/?{body}"))
+            .map(|u| {
+                u.query_pairs()
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn mofid_oidc_direct_login_full_pkce_flow() {
+        let pkce_challenge = Arc::new(RwLock::new(String::new()));
+        let seen_token_form = Arc::new(RwLock::new(HashMap::<String, String>::new()));
+        let seen_post_form = Arc::new(RwLock::new(HashMap::<String, String>::new()));
+        let pc = Arc::clone(&pkce_challenge);
+        let stf = Arc::clone(&seen_token_form);
+        let spf = Arc::clone(&seen_post_form);
+
+        let (base_url, handle) = spawn_mock_server(move |req| {
+            let path_only = req.path.split('?').next().unwrap_or("");
+            match (req.method.as_str(), path_only) {
+                ("GET", "/connect/authorize") => {
+                    if let Some(cc) = extract_query_param(&req.path, "code_challenge") {
+                        *pc.write().unwrap() = cc;
+                    }
+                    let redir = extract_query_param(&req.path, "redirect_uri").unwrap_or_default();
+                    let state = extract_query_param(&req.path, "state").unwrap_or_default();
+                    let ret = format!(
+                        "/connect/authorize/callback?client_id=easy_pkce&redirect_uri={}&state={state}",
+                        redir
+                    );
+                    MockHttpResp::html(302, "")
+                        .with_header(
+                            "Location",
+                            &format!("/Login?ReturnUrl={}", ret.replace('&', "%26").replace('?', "%3F").replace('=', "%3D")),
+                        )
+                        .with_header("Set-Cookie", "idsrv.xsrf=xs1; Path=/; HttpOnly")
+                }
+                ("GET", "/Login") => {
+                    let ret = extract_query_param(&req.path, "ReturnUrl").unwrap_or_default();
+                    MockHttpResp::html(
+                        200,
+                        &format!(
+                            r#"<!doctype html><html><body>
+                            <form method="post" action="/Login">
+                              <input name="Username" type="text" />
+                              <input name="Password" type="password" />
+                              <input name="ReturnUrl" type="hidden" value="{ret}" />
+                              <input name="__RequestVerificationToken" type="hidden" value="rv-mofid-1" />
+                            </form></body></html>"#
+                        ),
+                    )
+                    .with_header("Set-Cookie", ".AspNetCore.Antiforgery=af1; Path=/; HttpOnly")
+                }
+                ("POST", "/Login") => {
+                    let form = parse_form_urlencoded(&req.body);
+                    *spf.write().unwrap() = form.clone();
+                    let cookie = req.headers.get("cookie").cloned().unwrap_or_default();
+                    if form.get("Username").map(String::as_str) == Some("0011223344")
+                        && form.get("Password").map(String::as_str) == Some("mofid-pass")
+                        && form.get("__RequestVerificationToken").map(String::as_str)
+                            == Some("rv-mofid-1")
+                        && cookie.contains("af1")
+                    {
+                        MockHttpResp::html(302, "")
+                            .with_header(
+                                "Location",
+                                "/connect/authorize/callback?client_id=easy_pkce",
+                            )
+                            .with_header("Set-Cookie", ".AspNetCore.Identity.Application=id-mofid; HttpOnly")
+                    } else {
+                        MockHttpResp::html(200, r#"<div class="validation-summary-errors">نام کاربری اشتباه است</div>"#)
+                    }
+                }
+                ("GET", "/connect/authorize/callback") => {
+                    let cookie = req.headers.get("cookie").cloned().unwrap_or_default();
+                    if cookie.contains("id-mofid") {
+                        MockHttpResp::html(302, "").with_header(
+                            "Location",
+                            "https://d.easytrader.ir/auth-callback?code=mofid-code-777&state=ok",
+                        )
+                    } else {
+                        MockHttpResp::text(401, "missing session cookie")
+                    }
+                }
+                ("POST", "/connect/token") => {
+                    let form = parse_form_urlencoded(&req.body);
+                    *stf.write().unwrap() = form.clone();
+                    MockHttpResp::json(
+                        200,
+                        json!({
+                            "access_token": "jwt.mofid.access.token",
+                            "token_type": "Bearer",
+                            "expires_in": 3600
+                        }),
+                    )
+                }
+                _ => MockHttpResp::text(404, "not found"),
+            }
+        })
+        .await;
+
+        let mut cfg = BrokerEndpointConfig::default_for(BrokerKind::MofidEasyTrader);
+        cfg.dry_run = false;
+        cfg.web_login_url = Some(base_url.clone());
+        let adapter = HttpBrokerAdapter::new(cfg);
+        let acc = Account::new(
+            "مفید".into(),
+            "سهام".into(),
+            BrokerKind::MofidEasyTrader,
+            "0011223344".into(),
+            "mofid-pass".into(),
+        );
+
+        let sess = adapter.login(&acc, None).await.unwrap();
+        assert_eq!(sess.token, "jwt.mofid.access.token");
+        assert!(sess
+            .cookie_header
+            .as_deref()
+            .unwrap_or("")
+            .contains("id-mofid"));
+
+        // Verify SHA-256 PKCE code_verifier matches code_challenge sent to /connect/authorize
+        let token_form = seen_token_form.read().unwrap().clone();
+        assert_eq!(
+            token_form.get("grant_type").map(String::as_str),
+            Some("authorization_code")
+        );
+        assert_eq!(token_form.get("client_id").map(String::as_str), Some("easy_pkce"));
+        assert_eq!(token_form.get("code").map(String::as_str), Some("mofid-code-777"));
+        let verifier = token_form.get("code_verifier").unwrap();
+        let expected_cc = B64_URL.encode(Sha256::digest(verifier.as_bytes()));
+        assert_eq!(expected_cc, *pkce_challenge.read().unwrap());
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mofid_oidc_otp_challenge_and_submit() {
+        let (base_url, handle) = spawn_mock_server(move |req| {
+            let path_only = req.path.split('?').next().unwrap_or("");
+            match (req.method.as_str(), path_only) {
+                ("GET", "/connect/authorize") => MockHttpResp::html(302, "")
+                    .with_header("Location", "/Login?ReturnUrl=%2Fconnect%2Fauthorize%2Fcallback"),
+                ("GET", "/Login") => MockHttpResp::html(
+                    200,
+                    r#"<form method="post" action="/Login">
+                        <input name="Username" type="text" />
+                        <input name="Password" type="password" />
+                        <input name="ReturnUrl" type="hidden" value="/connect/authorize/callback" />
+                        <input name="__RequestVerificationToken" type="hidden" value="rv-1" />
+                    </form>"#,
+                )
+                .with_header("Set-Cookie", "af=1; HttpOnly"),
+                ("POST", "/Login") => MockHttpResp::html(302, "")
+                    .with_header("Location", "/Account/LoginWith2fa?ReturnUrl=%2Fconnect%2Fauthorize%2Fcallback")
+                    .with_header("Set-Cookie", "Identity.TwoFactorUserId=u2fa; HttpOnly"),
+                ("GET", "/Account/LoginWith2fa") => MockHttpResp::html(
+                    200,
+                    r#"<form method="post" action="/Account/LoginWith2fa">
+                        <input name="TwoFactorCode" type="text" />
+                        <input name="ReturnUrl" type="hidden" value="/connect/authorize/callback" />
+                        <input name="__RequestVerificationToken" type="hidden" value="rv-otp" />
+                    </form>"#,
+                ),
+                ("POST", "/Account/LoginWith2fa") => {
+                    let form = parse_form_urlencoded(&req.body);
+                    if form.get("TwoFactorCode").map(String::as_str) == Some("654321")
+                        && form.get("__RequestVerificationToken").map(String::as_str) == Some("rv-otp")
+                    {
+                        MockHttpResp::html(302, "")
+                            .with_header("Location", "/connect/authorize/callback")
+                            .with_header("Set-Cookie", ".AspNetCore.Identity.Application=ok2fa; HttpOnly")
+                    } else {
+                        MockHttpResp::html(200, r#"<div class="alert-danger">کد دو مرحله‌ای اشتباه است</div>"#)
+                    }
+                }
+                ("GET", "/connect/authorize/callback") => MockHttpResp::html(302, "")
+                    .with_header("Location", "https://d.easytrader.ir/auth-callback?code=mofid-otp-code"),
+                ("POST", "/connect/token") => MockHttpResp::json(
+                    200,
+                    json!({ "access_token": "jwt.mofid.after.otp" }),
+                ),
+                _ => MockHttpResp::text(404, "not found"),
+            }
+        })
+        .await;
+
+        let mut cfg = BrokerEndpointConfig::default_for(BrokerKind::MofidEasyTrader);
+        cfg.dry_run = false;
+        cfg.web_login_url = Some(base_url);
+        let adapter = HttpBrokerAdapter::new(cfg);
+        let acc = Account::new(
+            "مفید 2FA".into(),
+            "سهام".into(),
+            BrokerKind::MofidEasyTrader,
+            "user".into(),
+            "pass".into(),
+        );
+
+        let err = adapter.login(&acc, None).await.unwrap_err();
+        assert!(
+            matches!(err, BrokerError::OtpRequired { .. }),
+            "expected OtpRequired, got {err:?}"
+        );
+
+        let sess = adapter.submit_otp(&acc, "654321").await.unwrap();
+        assert_eq!(sess.token, "jwt.mofid.after.otp");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn agah_oidc_direct_login_captcha_refresh_and_pkce_flow() {
+        let cap_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_post_form = Arc::new(RwLock::new(HashMap::<String, String>::new()));
+        let cc = Arc::clone(&cap_counter);
+        let spf = Arc::clone(&seen_post_form);
+
+        let (base_url, handle) = spawn_mock_server(move |req| {
+            let path_only = req.path.split('?').next().unwrap_or("");
+            match (req.method.as_str(), path_only) {
+                ("GET", "/connect/authorize") => MockHttpResp::html(302, "").with_header(
+                    "Location",
+                    "/Account/Login?ReturnUrl=%2Fconnect%2Fauthorize%2Fcallback",
+                ),
+                ("GET", "/Account/Login") => MockHttpResp::html(
+                    200,
+                    r#"<form method="post" action="/?handler=Login">
+                        <input name="Username" type="text" />
+                        <input name="Password" type="password" />
+                        <input name="Captcha" type="text" />
+                        <input name="CapId" type="hidden" />
+                        <input name="InvokerSystemKey" type="hidden" value="" />
+                        <input name="RequestTypeId" type="hidden" value="1" />
+                        <input name="ReturnUrl" type="hidden" value="/connect/authorize/callback" />
+                        <input name="__RequestVerificationToken" type="hidden" value="rv-agah-1" />
+                    </form>"#,
+                )
+                .with_header("Set-Cookie", "agah.af=ok; HttpOnly"),
+                ("GET", "/Captcha/Captcha") => {
+                    let n = cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    MockHttpResp::json(
+                        200,
+                        json!({
+                            "image": null,
+                            "base64": "/9j/4AAQSkZJRgABAQAAAQABAAD/",
+                            "id": format!("cap-uuid-{n}")
+                        }),
+                    )
+                }
+                ("POST", "/") => {
+                    let form = parse_form_urlencoded(&req.body);
+                    *spf.write().unwrap() = form.clone();
+                    if form.get("CapId").map(String::as_str) == Some("cap-uuid-2")
+                        && form.get("Captcha").map(String::as_str) == Some("7890")
+                        && form.get("__RequestVerificationToken").map(String::as_str)
+                            == Some("rv-agah-1")
+                    {
+                        MockHttpResp::html(302, "")
+                            .with_header("Location", "/connect/authorize/callback")
+                            .with_header("Set-Cookie", "agah.auth=sess2; HttpOnly")
+                    } else {
+                        MockHttpResp::html(200, r#"<div class="text-danger">کد امنیتی نامعتبر است</div>"#)
+                    }
+                }
+                ("GET", "/connect/authorize/callback") => MockHttpResp::html(302, "")
+                    .with_header("Location", "https://online.agah.com?code=agah-code-999"),
+                ("POST", "/connect/token") => {
+                    let form = parse_form_urlencoded(&req.body);
+                    if form.get("client_id").map(String::as_str) == Some("tse_online_client_spa")
+                        && form.get("code").map(String::as_str) == Some("agah-code-999")
+                    {
+                        MockHttpResp::json(200, json!({ "access_token": "jwt.agah.live" }))
+                    } else {
+                        MockHttpResp::text(400, "invalid token request")
+                    }
+                }
+                _ => MockHttpResp::text(404, "not found"),
+            }
+        })
+        .await;
+
+        let mut cfg = BrokerEndpointConfig::default_for(BrokerKind::AgahWeb);
+        cfg.dry_run = false;
+        cfg.web_login_url = Some(base_url);
+        let adapter = HttpBrokerAdapter::new(cfg);
+        let acc = Account::new(
+            "آگاه".into(),
+            "سهام".into(),
+            BrokerKind::AgahWeb,
+            "agah-u".into(),
+            "agah-p".into(),
+        );
+
+        let err = adapter.login(&acc, None).await.unwrap_err();
+        match err {
+            BrokerError::CaptchaRequired {
+                captcha_image_base64,
+                ..
+            } => {
+                assert_eq!(
+                    captcha_image_base64.as_deref(),
+                    Some("/9j/4AAQSkZJRgABAQAAAQABAAD/")
+                );
+            }
+            other => panic!("expected CaptchaRequired, got {other:?}"),
+        }
+
+        let refreshed = adapter.fetch_captcha(&acc.id).await.unwrap();
+        assert!(refreshed.captcha_image_base64.starts_with("/9j/"));
+
+        let sess = adapter.login(&acc, Some("7890")).await.unwrap();
+        assert_eq!(sess.token, "jwt.agah.live");
+        let posted = seen_post_form.read().unwrap().clone();
+        assert_eq!(posted.get("CapId").map(String::as_str), Some("cap-uuid-2"));
+        assert_eq!(posted.get("Captcha").map(String::as_str), Some("7890"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn farabi_oidc_direct_login_captcha_mfa_and_pkce_flow() {
+        let (base_url, handle) = spawn_mock_server(move |req| {
+            let path_only = req.path.split('?').next().unwrap_or("");
+            match (req.method.as_str(), path_only) {
+                ("GET", "/connect/authorize") => MockHttpResp::html(302, "").with_header(
+                    "Location",
+                    "/Account/Login?ReturnUrl=%2Fconnect%2Fauthorize%2Fcallback",
+                ),
+                ("GET", "/api/v1/captcha/image") => MockHttpResp::json(
+                    200,
+                    json!({
+                        "statusCode": 200,
+                        "result": {
+                            "captchaId": "farabi-cap-id",
+                            "image": "iVBORw0KGgoAAAANSUhEUg=="
+                        }
+                    }),
+                ),
+                ("POST", "/api/v1/identity/login-password") => {
+                    let v: Value = serde_json::from_str(&req.body).unwrap();
+                    if v["captchaId"] == "farabi-cap-id" && v["captchaValue"] == "4321" {
+                        MockHttpResp::json(
+                            200,
+                            json!({
+                                "result": {
+                                    "isMfa": true,
+                                    "challenge": "mfa-ch-42",
+                                    "mobileNumber": "0912***8900"
+                                }
+                            }),
+                        )
+                    } else {
+                        MockHttpResp::json(400, json!({ "message": "کد امنیتی اشتباه است" }))
+                    }
+                }
+                ("POST", "/api/v1/identity/login/mfa/otp") => {
+                    let v: Value = serde_json::from_str(&req.body).unwrap();
+                    if v["challenge"] == "mfa-ch-42" && v["otp"] == "112233" {
+                        MockHttpResp::json(
+                            200,
+                            json!({
+                                "result": {
+                                    "returnUrl": "/connect/authorize/callback"
+                                }
+                            }),
+                        )
+                        .with_header("Set-Cookie", "farabi.sid=fok; HttpOnly")
+                    } else {
+                        MockHttpResp::json(400, json!({ "message": "کد OTP نادرست است" }))
+                    }
+                }
+                ("GET", "/connect/authorize/callback") => MockHttpResp::html(302, "")
+                    .with_header(
+                        "Location",
+                        "https://farabixo.irfarabi.com/auth/callback?code=farabi-code-555",
+                    ),
+                ("POST", "/connect/token") => MockHttpResp::json(
+                    200,
+                    json!({ "access_token": "jwt.farabi.access" }),
+                ),
+                _ => MockHttpResp::text(404, "not found"),
+            }
+        })
+        .await;
+
+        let mut cfg = BrokerEndpointConfig::default_for(BrokerKind::FarabiHelium);
+        cfg.dry_run = false;
+        cfg.web_login_url = Some(base_url);
+        let adapter = HttpBrokerAdapter::new(cfg);
+        let acc = Account::new(
+            "فارابی".into(),
+            "سهام".into(),
+            BrokerKind::FarabiHelium,
+            "farabi-u".into(),
+            "farabi-p".into(),
+        );
+
+        let err1 = adapter.login(&acc, None).await.unwrap_err();
+        assert!(matches!(err1, BrokerError::CaptchaRequired { .. }));
+
+        let err2 = adapter.login(&acc, Some("4321")).await.unwrap_err();
+        match err2 {
+            BrokerError::OtpRequired { destination, .. } => {
+                assert_eq!(destination.as_deref(), Some("0912***8900"));
+            }
+            other => panic!("expected OtpRequired, got {other:?}"),
+        }
+
+        let sess = adapter.submit_otp(&acc, "112233").await.unwrap();
+        assert_eq!(sess.token, "jwt.farabi.access");
+        assert!(sess
+            .cookie_header
+            .as_deref()
+            .unwrap_or("")
+            .contains("farabi.sid=fok"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn nahayat_direct_login_and_otp_confirm() {
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let m = Arc::clone(&mode);
+        let (base_url, handle) = spawn_mock_server(move |req| {
+            let cur = m.load(std::sync::atomic::Ordering::SeqCst);
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/online/v2/api/auth") => {
+                    let form = parse_form_urlencoded(&req.body);
+                    assert_eq!(form.get("username").map(String::as_str), Some("nh-u"));
+                    assert_eq!(form.get("password").map(String::as_str), Some("nh-p"));
+                    if cur == 0 {
+                        MockHttpResp::json(
+                            200,
+                            json!({ "needConfirm": true, "mobile": "0912***0011" }),
+                        )
+                        .with_header("Set-Cookie", "ERSHAN_PRE=p1; Path=/; HttpOnly")
+                    } else {
+                        MockHttpResp::text(204, "")
+                            .with_header("Set-Cookie", "ERSHAN_AUTH=direct204; Path=/; HttpOnly")
+                    }
+                }
+                ("POST", "/online/v2/api/auth/confirm") => {
+                    let form = parse_form_urlencoded(&req.body);
+                    assert_eq!(form.get("code").map(String::as_str), Some("998877"));
+                    MockHttpResp::json(200, json!({ "token": "nahayat-tok-1" }))
+                        .with_header("Set-Cookie", "ERSHAN_SESSION=confirmed; Path=/; HttpOnly")
+                }
+                _ => MockHttpResp::text(404, "not found"),
+            }
+        })
+        .await;
+
+        let mut cfg = BrokerEndpointConfig::default_for(BrokerKind::NahayatNeoTrader);
+        cfg.dry_run = false;
+        cfg.api_base_url = Some(base_url);
+        let adapter = HttpBrokerAdapter::new(cfg);
+        let acc = Account::new(
+            "نهایت‌نگر".into(),
+            "سهام".into(),
+            BrokerKind::NahayatNeoTrader,
+            "nh-u".into(),
+            "nh-p".into(),
+        );
+
+        let err = adapter.login(&acc, None).await.unwrap_err();
+        assert!(matches!(err, BrokerError::OtpRequired { .. }));
+
+        let sess = adapter.submit_otp(&acc, "998877").await.unwrap();
+        assert_eq!(sess.token, "nahayat-tok-1");
+        assert!(sess
+            .cookie_header
+            .as_deref()
+            .unwrap_or("")
+            .contains("ERSHAN_SESSION=confirmed"));
+
+        // Verify direct HTTP 204 cookie-only flow as well
+        mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        let sess_204 = adapter.login(&acc, None).await.unwrap();
+        assert!(sess_204
+            .cookie_header
+            .as_deref()
+            .unwrap_or("")
+            .contains("ERSHAN_AUTH=direct204"));
 
         handle.abort();
     }

@@ -144,8 +144,8 @@ impl Storage {
             "#,
         )?;
         let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if user_version < 1 {
-            Self::migrate_v0_to_v1(&mut conn)?;
+        if user_version < 2 {
+            Self::migrate_broker_configs_to(&mut conn, 2)?;
         }
         Ok(())
     }
@@ -260,6 +260,13 @@ impl Storage {
                 .api_base_url
                 .as_deref()
                 .is_none_or(|s| s.trim().is_empty())
+                || (cfg.broker == BrokerKind::FarabiHelium
+                    && cfg
+                        .api_base_url
+                        .as_deref()
+                        .is_some_and(|s| {
+                            Self::normalize_url_key(s) == "https://farabixo.irfarabi.com"
+                        }))
             {
                 let target_api = if is_custom_base {
                     Some(cfg.base_url.trim().to_string())
@@ -289,7 +296,10 @@ impl Storage {
         (cfg, changed)
     }
 
-    fn migrate_v0_to_v1(conn: &mut Connection) -> Result<(), StorageError> {
+    fn migrate_broker_configs_to(
+        conn: &mut Connection,
+        target_version: i64,
+    ) -> Result<(), StorageError> {
         let tx = conn.transaction()?;
         let rows: Vec<(String, String)> = {
             let mut stmt = tx.prepare("SELECT broker_id, config_json FROM broker_configs")?;
@@ -315,7 +325,7 @@ impl Storage {
             }
         }
 
-        tx.execute_batch("PRAGMA user_version = 1;")?;
+        tx.execute_batch(&format!("PRAGMA user_version = {target_version};"))?;
         tx.commit()?;
         Ok(())
     }
@@ -950,13 +960,13 @@ mod tests {
 
         let store = Storage::from_conn_for_test(conn).unwrap();
 
-        // Check PRAGMA user_version == 1
+        // Check PRAGMA user_version == 2
         {
             let guard = store.conn.lock().unwrap();
             let ver: i64 = guard
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver, 1);
+            assert_eq!(ver, 2);
         }
 
         let cfgs = store.get_broker_configs().unwrap();
@@ -1024,7 +1034,86 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver_after, 1);
+        assert_eq!(ver_after, 2);
+    }
+
+    #[test]
+    fn db_v1_to_v2_migration_preserves_user_data() {
+        let conn = Connection::open_in_memory().unwrap();
+        let initial = Storage::from_conn_for_test(conn).unwrap();
+        // Seed a v1 DB state: Farabi with old api_base_url, custom Farabi custom base, and an account.
+        let acc = Account::new(
+            "حساب فارابی".into(),
+            "سهام".into(),
+            BrokerKind::FarabiHelium,
+            "09120000000".into(),
+            "SecretPass!".into(),
+        );
+        initial.upsert_account(&acc).unwrap();
+        initial
+            .save_account_session(&acc.id, "old-tok", Some("sid=1"), None)
+            .unwrap();
+        {
+            let guard = initial.conn.lock().unwrap();
+            let v1_farabi = r#"{"broker":"farabi_helium","protocol":"generic_rest","base_url":"https://farabixo.irfarabi.com","web_login_url":"https://farabixo.irfarabi.com","api_base_url":"https://farabixo.irfarabi.com","order_path":"/api/v1/order","login_path":"/api/v1/auth/login","dry_run":false,"timeout_ms":5000}"#;
+            guard
+                .execute(
+                    "INSERT OR REPLACE INTO broker_configs (broker_id, config_json) VALUES ('farabi_helium', ?1)",
+                    params![v1_farabi],
+                )
+                .unwrap();
+            let custom_mofid = r#"{"broker":"mofid_easy_trader","protocol":"mofid_easy_trader","base_url":"https://custom.easy.local","web_login_url":"https://custom.login.local","api_base_url":"https://custom.api.local","order_path":"/api/v1/oms/order","login_path":"/api/v1/auth/login","dry_run":false,"timeout_ms":5000}"#;
+            guard
+                .execute(
+                    "INSERT OR REPLACE INTO broker_configs (broker_id, config_json) VALUES ('mofid_easytrader', ?1)",
+                    params![custom_mofid],
+                )
+                .unwrap();
+            guard.execute_batch("PRAGMA user_version = 1;").unwrap();
+        }
+
+        // Re-run init_schema to trigger v1 -> v2 migration
+        initial.init_schema().unwrap();
+
+        let ver: i64 = initial
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 2);
+
+        let cfgs = initial.get_broker_configs().unwrap();
+        let farabi = cfgs
+            .iter()
+            .find(|c| c.broker == BrokerKind::FarabiHelium)
+            .unwrap();
+        assert_eq!(
+            farabi.api_base_url.as_deref(),
+            Some("https://gateway.farabixo.com/api/v2")
+        );
+
+        let mofid = cfgs
+            .iter()
+            .find(|c| c.broker == BrokerKind::MofidEasyTrader)
+            .unwrap();
+        assert_eq!(mofid.base_url, "https://custom.easy.local");
+        assert_eq!(
+            mofid.web_login_url.as_deref(),
+            Some("https://custom.login.local")
+        );
+        assert_eq!(
+            mofid.api_base_url.as_deref(),
+            Some("https://custom.api.local")
+        );
+
+        let accounts = initial.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].password, "SecretPass!");
+        assert_eq!(
+            initial.load_account_session(&acc.id).unwrap().unwrap().0,
+            "old-tok"
+        );
     }
 
     #[test]
