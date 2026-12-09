@@ -12,6 +12,12 @@ pub enum BrokerError {
         captcha_image_base64: Option<String>,
         detail: String,
     },
+    #[error("احراز هویت دو مرحله‌ای (کد تایید) مورد نیاز است: {detail}")]
+    OtpRequired {
+        contact_point: String,
+        destination: Option<String>,
+        detail: String,
+    },
     #[error("احراز هویت ناموفق بود: {0}")]
     AuthFailed(String),
     #[error("خطای شبکه در ارتباط با کارگزاری: {0}")]
@@ -20,6 +26,12 @@ pub enum BrokerError {
     Protocol(String),
     #[error("آداپتور کارگزاری یافت نشد")]
     UnsupportedBroker,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptchaChallenge {
+    pub captcha_image_base64: String,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +56,18 @@ pub trait BrokerAdapter: Send + Sync {
         account: &Account,
         manual_captcha: Option<&str>,
     ) -> Result<SessionState, BrokerError>;
+
+    async fn fetch_captcha(&self, _account_id: &str) -> Result<CaptchaChallenge, BrokerError> {
+        Err(BrokerError::UnsupportedBroker)
+    }
+
+    async fn submit_otp(
+        &self,
+        _account: &Account,
+        _otp_code: &str,
+    ) -> Result<SessionState, BrokerError> {
+        Err(BrokerError::UnsupportedBroker)
+    }
 
     async fn fetch_buying_power(&self, session: &SessionState) -> Result<i64, BrokerError>;
 

@@ -1,6 +1,6 @@
 use cheetah_core::{
     decrypt_secret, encrypt_secret, Account, ActiveOrder, BrokerEndpointConfig, BrokerKind,
-    CryptoError, OrderResult, ProfileConfig, ScheduleConfig,
+    BrokerProtocol, CryptoError, OrderResult, ProfileConfig, ScheduleConfig,
 };
 use chrono::{DateTime, Utc};
 use directories::BaseDirs;
@@ -31,6 +31,8 @@ pub struct BackupBundle {
     pub accounts: Vec<Account>,
     pub broker_configs: Vec<BrokerEndpointConfig>,
 }
+
+pub type AccountSessionRecord = (String, Option<String>, Option<String>);
 
 #[derive(Clone)]
 pub struct Storage {
@@ -85,7 +87,7 @@ impl Storage {
     }
 
     fn init_schema(&self) -> Result<(), StorageError> {
-        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let mut conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS accounts (
@@ -105,6 +107,14 @@ impl Storage {
             CREATE TABLE IF NOT EXISTS broker_configs (
                 broker_id TEXT PRIMARY KEY,
                 config_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS account_sessions (
+                account_id TEXT PRIMARY KEY,
+                token_enc TEXT NOT NULL DEFAULT '',
+                cookie_header_enc TEXT,
+                session_url TEXT,
+                updated_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS order_logs (
@@ -133,6 +143,180 @@ impl Storage {
             );
             "#,
         )?;
+        let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if user_version < 1 {
+            Self::migrate_v0_to_v1(&mut conn)?;
+        }
+        Ok(())
+    }
+
+    fn normalize_url_key(url: &str) -> String {
+        let trimmed = url.trim().trim_end_matches('/').to_ascii_lowercase();
+        if let Some(rest) = trimmed.strip_prefix("http://") {
+            format!("https://{rest}")
+        } else {
+            trimmed
+        }
+    }
+
+    fn stale_base_urls(kind: BrokerKind) -> &'static [&'static str] {
+        match kind {
+            BrokerKind::MofidTitan => &["https://titan.emofid.com", "https://login.emofid.com"],
+            BrokerKind::AgahOld => &["https://bourse.agah.com", "https://sso.agah.com"],
+            BrokerKind::FarabiHelium => &["https://helium.farabixo.com"],
+            BrokerKind::NahayatNahaRokh => &[
+                "https://naharokh.nahayatnegar.com",
+                "https://neotrader.nahayatnegar.com",
+            ],
+            BrokerKind::DanayanTrader => &["https://danayantrader.ir"],
+            BrokerKind::HafezTrader => &["https://trader.hafezbroker.ir"],
+            BrokerKind::SkyTrader => &["https://skytrader.ir"],
+            BrokerKind::ExirWeb => &["https://exir.ir"],
+            BrokerKind::ExirOld => &["https://old.exir.ir"],
+            BrokerKind::OnlinePlus => &["https://onlineplus.ir"],
+            BrokerKind::Chogan => &["https://chogantrader.ir"],
+            BrokerKind::Omex => &["https://omex.ir"],
+            BrokerKind::Smart => &["https://smarttrader.ir"],
+            BrokerKind::Lomino => &["https://mdpusher.lomino.ir"],
+            _ => &[],
+        }
+    }
+
+    fn is_stale_base_url(kind: BrokerKind, url: &str) -> bool {
+        let norm = Self::normalize_url_key(url);
+        Self::stale_base_urls(kind)
+            .iter()
+            .any(|stale| Self::normalize_url_key(stale) == norm)
+    }
+
+    fn normalize_broker_config(mut cfg: BrokerEndpointConfig) -> (BrokerEndpointConfig, bool) {
+        let fresh = BrokerEndpointConfig::default_for(cfg.broker);
+        let mut changed = false;
+
+        let was_stale_base = Self::is_stale_base_url(cfg.broker, &cfg.base_url);
+        if was_stale_base && cfg.base_url != fresh.base_url {
+            cfg.base_url = fresh.base_url.clone();
+            changed = true;
+        }
+
+        if cfg.broker == BrokerKind::DanayanTrader && cfg.protocol == BrokerProtocol::ExirRayan {
+            cfg.protocol = BrokerProtocol::TadbirOnlinePlus;
+            if cfg.order_path == "/api/v1/order" {
+                cfg.order_path = fresh.order_path.clone();
+            }
+            if cfg.orders_path == "/api/v1/order/open" {
+                cfg.orders_path = fresh.orders_path.clone();
+            }
+            if cfg.edit_order_path == "/api/v1/order/edit" {
+                cfg.edit_order_path = fresh.edit_order_path.clone();
+            }
+            if cfg.cancel_order_path == "/api/v1/order/cancel" {
+                cfg.cancel_order_path = fresh.cancel_order_path.clone();
+            }
+            if cfg.remain_path == "/api/v1/accounting/remain" {
+                cfg.remain_path = fresh.remain_path.clone();
+            }
+            changed = true;
+        }
+
+        if (cfg.login_path.trim().is_empty() || cfg.login_path.trim() == "/api/v1/auth/login")
+            && cfg.login_path != fresh.login_path
+        {
+            cfg.login_path = fresh.login_path.clone();
+            changed = true;
+        }
+
+        let is_custom_base = !was_stale_base
+            && !cfg.base_url.trim().is_empty()
+            && Self::normalize_url_key(&cfg.base_url)
+                != Self::normalize_url_key(cfg.broker.default_base_url());
+
+        if was_stale_base {
+            if cfg.web_login_url != fresh.web_login_url {
+                cfg.web_login_url = fresh.web_login_url.clone();
+                changed = true;
+            }
+            if cfg.api_base_url != fresh.api_base_url {
+                cfg.api_base_url = fresh.api_base_url.clone();
+                changed = true;
+            }
+        } else {
+            if cfg
+                .web_login_url
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                let target_web = if is_custom_base {
+                    Some(cfg.base_url.trim().to_string())
+                } else {
+                    fresh.web_login_url.clone()
+                };
+                if cfg.web_login_url != target_web {
+                    cfg.web_login_url = target_web;
+                    changed = true;
+                }
+            }
+            if cfg
+                .api_base_url
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                let target_api = if is_custom_base {
+                    Some(cfg.base_url.trim().to_string())
+                } else {
+                    fresh.api_base_url.clone()
+                };
+                if cfg.api_base_url != target_api {
+                    cfg.api_base_url = target_api;
+                    changed = true;
+                }
+            }
+        }
+
+        if cfg.captcha_path.trim().is_empty() {
+            cfg.captcha_path = fresh.captcha_path.clone();
+            changed = true;
+        }
+        if cfg.otp_path.trim().is_empty() {
+            cfg.otp_path = fresh.otp_path.clone();
+            changed = true;
+        }
+        if cfg.set_cookie_path.trim().is_empty() {
+            cfg.set_cookie_path = fresh.set_cookie_path.clone();
+            changed = true;
+        }
+
+        (cfg, changed)
+    }
+
+    fn migrate_v0_to_v1(conn: &mut Connection) -> Result<(), StorageError> {
+        let tx = conn.transaction()?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT broker_id, config_json FROM broker_configs")?;
+            let mapped = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut items = Vec::new();
+            for item in mapped {
+                items.push(item?);
+            }
+            items
+        };
+
+        for (broker_id, config_json) in rows {
+            let Ok(raw_cfg) = serde_json::from_str::<BrokerEndpointConfig>(&config_json) else {
+                continue;
+            };
+            let (cfg, changed) = Self::normalize_broker_config(raw_cfg);
+            if changed {
+                let updated_json = serde_json::to_string(&cfg)?;
+                tx.execute(
+                    "UPDATE broker_configs SET config_json = ?1 WHERE broker_id = ?2",
+                    params![updated_json, broker_id],
+                )?;
+            }
+        }
+
+        tx.execute_batch("PRAGMA user_version = 1;")?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -235,8 +419,95 @@ impl Storage {
     }
 
     pub fn delete_account(&self, account_id: &str) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+        tx.execute(
+            "DELETE FROM account_sessions WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn save_account_session(
+        &self,
+        account_id: &str,
+        token: &str,
+        cookie_header: Option<&str>,
+        session_url: Option<&str>,
+    ) -> Result<(), StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
-        conn.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+        let token_enc = encrypt_secret(&self.key_seed, token)?;
+        let cookie_header_enc = match cookie_header {
+            Some(c) if !c.trim().is_empty() => Some(encrypt_secret(&self.key_seed, c)?),
+            _ => None,
+        };
+        let session_url_clean = session_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        conn.execute(
+            r#"
+            INSERT INTO account_sessions (account_id, token_enc, cookie_header_enc, session_url, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(account_id) DO UPDATE SET
+                token_enc = excluded.token_enc,
+                cookie_header_enc = excluded.cookie_header_enc,
+                session_url = excluded.session_url,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                account_id,
+                token_enc,
+                cookie_header_enc,
+                session_url_clean,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_account_session(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<AccountSessionRecord>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let mut stmt = conn.prepare(
+            "SELECT token_enc, cookie_header_enc, session_url FROM account_sessions WHERE account_id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![account_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        if let Some(row) = rows.next() {
+            let (token_enc, cookie_enc, session_url) = row?;
+            let token = decrypt_secret(&self.key_seed, &token_enc)?;
+            let cookie_header = match cookie_enc {
+                Some(enc) if !enc.trim().is_empty() => {
+                    let dec = decrypt_secret(&self.key_seed, &enc)?;
+                    if dec.trim().is_empty() {
+                        None
+                    } else {
+                        Some(dec)
+                    }
+                }
+                _ => None,
+            };
+            return Ok(Some((token, cookie_header, session_url)));
+        }
+        Ok(None)
+    }
+
+    pub fn clear_account_session(&self, account_id: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        conn.execute(
+            "DELETE FROM account_sessions WHERE account_id = ?1",
+            params![account_id],
+        )?;
         Ok(())
     }
 
@@ -418,13 +689,64 @@ impl Storage {
 
     pub fn import_backup_json(&self, json: &str) -> Result<usize, StorageError> {
         let bundle: BackupBundle = serde_json::from_str(json)?;
+        let mut conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let tx = conn.transaction()?;
+
         for cfg in &bundle.broker_configs {
-            self.save_broker_config(cfg)?;
+            let (normalized, _) = Self::normalize_broker_config(cfg.clone());
+            let json_str = serde_json::to_string(&normalized)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO broker_configs (broker_id, config_json) VALUES (?1, ?2)",
+                params![normalized.broker.id(), json_str],
+            )?;
         }
+
         for acc in &bundle.accounts {
-            self.upsert_account(acc)?;
+            let broker_json = serde_json::to_string(&acc.broker)?;
+            let password_enc = encrypt_secret(&self.key_seed, &acc.password)?;
+            tx.execute(
+                r#"
+                INSERT INTO accounts (id, title, category, broker_json, username, password_enc, bourse_code, buying_power, is_logged_in, enabled, created_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    category = excluded.category,
+                    broker_json = excluded.broker_json,
+                    username = excluded.username,
+                    password_enc = excluded.password_enc,
+                    bourse_code = excluded.bourse_code,
+                    buying_power = excluded.buying_power,
+                    is_logged_in = excluded.is_logged_in,
+                    enabled = excluded.enabled
+                "#,
+                params![
+                    acc.id,
+                    acc.title,
+                    acc.category,
+                    broker_json,
+                    acc.username,
+                    password_enc,
+                    acc.bourse_code,
+                    acc.buying_power,
+                    if acc.is_logged_in { 1 } else { 0 },
+                    if acc.enabled { 1 } else { 0 },
+                    acc.created_at.to_rfc3339(),
+                ],
+            )?;
         }
+
+        tx.commit()?;
         Ok(bundle.accounts.len())
+    }
+
+    #[cfg(test)]
+    fn from_conn_for_test(conn: Connection) -> Result<Self, StorageError> {
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            key_seed: "in-memory-test-seed".to_string(),
+        };
+        store.init_schema()?;
+        Ok(store)
     }
 }
 
@@ -506,5 +828,322 @@ mod tests {
         assert_eq!(store.list_active_orders(Some(&acc.id)).unwrap().len(), 1);
         store.delete_active_order("ORD-1").unwrap();
         assert!(store.list_active_orders(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_v0_to_v1_migration_upgrades_stale_defaults_and_preserves_custom_and_data() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Simulate v0.3/v0.4 schema at PRAGMA user_version = 0
+        conn.execute_batch(
+            r#"
+            CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL,
+                broker_json TEXT NOT NULL,
+                username TEXT NOT NULL,
+                password_enc TEXT NOT NULL,
+                bourse_code TEXT,
+                buying_power INTEGER NOT NULL DEFAULT 0,
+                is_logged_in INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE broker_configs (
+                broker_id TEXT PRIMARY KEY,
+                config_json TEXT NOT NULL
+            );
+            CREATE TABLE order_logs (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                timestamp TEXT NOT NULL
+            );
+            CREATE TABLE profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE active_orders (
+                order_id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            "#,
+        )
+        .unwrap();
+
+        let seed = "in-memory-test-seed";
+        let pw_enc = encrypt_secret(seed, "KeepMySecret!").unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, title, category, broker_json, username, password_enc, bourse_code, buying_power, is_logged_in, enabled, created_at)
+             VALUES ('acc-1', 'حساب قدیمی', 'سهام', '\"danayan_trader\"', 'u1', ?1, 'B-1', 12000000, 0, 1, '2025-01-01T00:00:00Z')",
+            params![pw_enc],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('ntp_server', 'time.google.com')",
+            [],
+        )
+        .unwrap();
+        let profile_json = serde_json::to_string(&ProfileConfig {
+            id: "p1".into(),
+            name: "پروفایل تست".into(),
+            schedule: ScheduleConfig::default(),
+            default_order: None,
+        })
+        .unwrap();
+        conn.execute(
+            "INSERT INTO profiles (id, name, payload_json) VALUES ('p1', 'پروفایل تست', ?1)",
+            params![profile_json],
+        )
+        .unwrap();
+
+        // Stale v0.3/v0.4 configs (including mixed case, http://, trailing slash, missing new fields)
+        let stale_entries = [
+            (
+                "danayan_trader",
+                r#"{"broker":"danayan_trader","protocol":"exir_rayan","base_url":"http://DanayanTrader.ir/","order_path":"/api/v1/order","login_path":"/api/v1/auth/login","orders_path":"/api/v1/order/open","edit_order_path":"/api/v1/order/edit","cancel_order_path":"/api/v1/order/cancel","remain_path":"/api/v1/accounting/remain","dry_run":false,"timeout_ms":5000}"#,
+            ),
+            (
+                "mofid_titan",
+                r#"{"broker":"mofid_titan","protocol":"mofid_easy_trader","base_url":"https://titan.emofid.com/","order_path":"/api/v1/oms/order","login_path":"/api/v1/auth/login","dry_run":true,"timeout_ms":5000}"#,
+            ),
+            (
+                "agah_old",
+                r#"{"broker":"agah_old","protocol":"agah_asa","base_url":"https://sso.agah.com","order_path":"/api/v1/Order/Send","login_path":"/api/v1/auth/login","dry_run":true,"timeout_ms":5000}"#,
+            ),
+            (
+                "hafez_trader",
+                r#"{"broker":"hafez_trader","protocol":"tadbir_online_plus","base_url":"https://trader.hafezbroker.ir","order_path":"/Web/V1/Order/Post","login_path":"/api/v1/auth/login","dry_run":true,"timeout_ms":5000}"#,
+            ),
+            (
+                "sky_trader",
+                r#"{"broker":"sky_trader","protocol":"tadbir_online_plus","base_url":"https://skytrader.ir","order_path":"/Web/V1/Order/Post","login_path":"/api/v1/auth/login","dry_run":true,"timeout_ms":5000}"#,
+            ),
+            (
+                "omex",
+                r#"{"broker":"omex","protocol":"exir_rayan","base_url":"https://omex.ir","order_path":"/api/v1/order","login_path":"/api/v1/auth/login","dry_run":true,"timeout_ms":5000}"#,
+            ),
+            (
+                "lomino",
+                r#"{"broker":"lomino","protocol":"generic_rest","base_url":"https://mdpusher.lomino.ir","order_path":"/api/v1/order","login_path":"/api/v1/auth/login","dry_run":true,"timeout_ms":5000}"#,
+            ),
+            // User-customized portal URL must NOT be overwritten
+            (
+                "exir_web",
+                r#"{"broker":"exir_web","protocol":"exir_rayan","base_url":"https://custom.parsian-exir.ir","order_path":"/api/v1/order","login_path":"/api/v1/auth/login","dry_run":false,"timeout_ms":4000}"#,
+            ),
+        ];
+        for (bid, json_str) in stale_entries {
+            conn.execute(
+                "INSERT INTO broker_configs (broker_id, config_json) VALUES (?1, ?2)",
+                params![bid, json_str],
+            )
+            .unwrap();
+        }
+
+        let store = Storage::from_conn_for_test(conn).unwrap();
+
+        // Check PRAGMA user_version == 1
+        {
+            let guard = store.conn.lock().unwrap();
+            let ver: i64 = guard
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, 1);
+        }
+
+        let cfgs = store.get_broker_configs().unwrap();
+        let find = |k: BrokerKind| cfgs.iter().find(|c| c.broker == k).unwrap().clone();
+
+        let danayan = find(BrokerKind::DanayanTrader);
+        assert_eq!(danayan.protocol, BrokerProtocol::TadbirOnlinePlus);
+        assert_eq!(danayan.base_url, "https://api.danayan.broker");
+        assert_eq!(
+            danayan.web_login_url.as_deref(),
+            Some("https://online.danayan.broker")
+        );
+        assert_eq!(danayan.login_path, "/Web/V2/Authenticate/Login");
+        assert_eq!(danayan.order_path, "/Web/V1/Order/Post");
+        assert!(!danayan.dry_run);
+
+        assert_eq!(find(BrokerKind::MofidTitan).base_url, "https://d.easytrader.ir");
+        assert_eq!(find(BrokerKind::AgahOld).base_url, "https://online.agah.com");
+        assert_eq!(
+            find(BrokerKind::HafezTrader).base_url,
+            "https://api.hafezbroker.ir"
+        );
+        assert_eq!(
+            find(BrokerKind::HafezTrader).login_path,
+            "/Web/V2/Authenticate/Login"
+        );
+        assert_eq!(
+            find(BrokerKind::SkyTrader).base_url,
+            "https://api.samanbourse.ir"
+        );
+        assert_eq!(find(BrokerKind::Omex).base_url, "");
+        assert_eq!(find(BrokerKind::Omex).web_login_url, None);
+        assert_eq!(find(BrokerKind::Lomino).base_url, "https://lomino.ir");
+
+        // User-customized URL & settings preserved
+        let custom_exir = find(BrokerKind::ExirWeb);
+        assert_eq!(custom_exir.base_url, "https://custom.parsian-exir.ir");
+        assert_eq!(
+            custom_exir.web_login_url.as_deref(),
+            Some("https://custom.parsian-exir.ir")
+        );
+        assert_eq!(
+            custom_exir.api_base_url.as_deref(),
+            Some("https://custom.parsian-exir.ir")
+        );
+        assert!(!custom_exir.dry_run);
+        assert_eq!(custom_exir.timeout_ms, 4000);
+
+        // Accounts, encrypted passwords, profiles, settings preserved
+        let accounts = store.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].password, "KeepMySecret!");
+        assert_eq!(accounts[0].buying_power, 12_000_000);
+        assert_eq!(
+            store.get_setting("ntp_server").unwrap().as_deref(),
+            Some("time.google.com")
+        );
+        assert_eq!(store.list_profiles().unwrap()[0].id, "p1");
+
+        // Migration is idempotent when re-run
+        store.init_schema().unwrap();
+        let ver_after: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver_after, 1);
+    }
+
+    #[test]
+    fn test_account_sessions_encrypted_roundtrip_and_delete() {
+        let store = Storage::open_in_memory().unwrap();
+        let acc = Account::new(
+            "حساب نشست".into(),
+            "سهام".into(),
+            BrokerKind::DanayanTrader,
+            "user1".into(),
+            "pass1".into(),
+        );
+        store.upsert_account(&acc).unwrap();
+
+        assert!(store.load_account_session(&acc.id).unwrap().is_none());
+
+        store
+            .save_account_session(
+                &acc.id,
+                "secret-jwt-token-123",
+                Some("ASP.NET_SessionId=xyz; HttpOnly"),
+                Some("https://online.danayan.broker"),
+            )
+            .unwrap();
+
+        // Confirm stored values are encrypted in SQLite
+        {
+            let guard = store.conn.lock().unwrap();
+            let (tok_enc, cookie_enc): (String, Option<String>) = guard
+                .query_row(
+                    "SELECT token_enc, cookie_header_enc FROM account_sessions WHERE account_id = ?1",
+                    params![acc.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert!(tok_enc.starts_with("enc:v1:"));
+            assert!(!tok_enc.contains("secret-jwt-token-123"));
+            let c_enc = cookie_enc.unwrap();
+            assert!(c_enc.starts_with("enc:v1:"));
+            assert!(!c_enc.contains("ASP.NET_SessionId"));
+        }
+
+        let loaded = store.load_account_session(&acc.id).unwrap().unwrap();
+        assert_eq!(loaded.0, "secret-jwt-token-123");
+        assert_eq!(
+            loaded.1.as_deref(),
+            Some("ASP.NET_SessionId=xyz; HttpOnly")
+        );
+        assert_eq!(
+            loaded.2.as_deref(),
+            Some("https://online.danayan.broker")
+        );
+
+        // Clear removes session
+        store.clear_account_session(&acc.id).unwrap();
+        assert!(store.load_account_session(&acc.id).unwrap().is_none());
+
+        // Re-save and verify delete_account cascades to account_sessions
+        store
+            .save_account_session(&acc.id, "tok2", None, None)
+            .unwrap();
+        assert!(store.load_account_session(&acc.id).unwrap().is_some());
+        store.delete_account(&acc.id).unwrap();
+        assert!(store.load_account_session(&acc.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_import_backup_normalizes_stale_v04_configs_and_is_atomic() {
+        let store = Storage::open_in_memory().unwrap();
+        let legacy_backup = r#"{
+            "version": 1,
+            "exported_at": "2025-01-01T00:00:00Z",
+            "accounts": [],
+            "broker_configs": [
+                {
+                    "broker": "danayan_trader",
+                    "protocol": "exir_rayan",
+                    "base_url": "https://danayantrader.ir",
+                    "order_path": "/api/v1/order",
+                    "login_path": "/api/v1/auth/login",
+                    "orders_path": "/api/v1/order/open",
+                    "edit_order_path": "/api/v1/order/edit",
+                    "cancel_order_path": "/api/v1/order/cancel",
+                    "remain_path": "/api/v1/accounting/remain",
+                    "dry_run": false,
+                    "timeout_ms": 5000
+                },
+                {
+                    "broker": "exir_web",
+                    "protocol": "exir_rayan",
+                    "base_url": "https://custom.parsian-exir.ir",
+                    "order_path": "/api/v1/order",
+                    "login_path": "/api/v1/auth/login",
+                    "dry_run": false,
+                    "timeout_ms": 4000
+                }
+            ]
+        }"#;
+        let count = store.import_backup_json(legacy_backup).unwrap();
+        assert_eq!(count, 0);
+        let cfgs = store.get_broker_configs().unwrap();
+        let danayan = cfgs
+            .iter()
+            .find(|c| c.broker == BrokerKind::DanayanTrader)
+            .unwrap();
+        assert_eq!(danayan.protocol, BrokerProtocol::TadbirOnlinePlus);
+        assert_eq!(danayan.base_url, "https://api.danayan.broker");
+        assert_eq!(
+            danayan.web_login_url.as_deref(),
+            Some("https://online.danayan.broker")
+        );
+        assert_eq!(danayan.order_path, "/Web/V1/Order/Post");
+        assert!(!danayan.dry_run);
+
+        let exir = cfgs.iter().find(|c| c.broker == BrokerKind::ExirWeb).unwrap();
+        assert_eq!(exir.base_url, "https://custom.parsian-exir.ir");
+        assert_eq!(
+            exir.web_login_url.as_deref(),
+            Some("https://custom.parsian-exir.ir")
+        );
     }
 }

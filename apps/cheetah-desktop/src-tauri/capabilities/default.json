@@ -4,6 +4,16 @@
   "description": "Default capability for CheetahRust main window",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:event:default",
+    "core:window:default",
+    "core:window:allow-show",
+    "core:window:allow-close",
+    "core:window:allow-set-focus",
+    "core:webview:default",
+    "core:webview:allow-webview-show",
+    "core:webview:allow-webview-close",
+    "core:webview:allow-set-webview-focus",
+    "core:webview:allow-clear-all-browsing-data"
   ]
 }

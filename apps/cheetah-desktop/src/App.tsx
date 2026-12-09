@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   Activity,
+  AlertTriangle,
   ArrowDown,
   ArrowDownToLine,
   ArrowUp,
@@ -21,6 +22,7 @@ import {
   FlaskConical,
   Gauge,
   Globe,
+  KeyRound,
   ListOrdered,
   Lock,
   LogIn,
@@ -68,6 +70,9 @@ interface BrokerMetadata {
   display_name_fa: string;
   platform_group: string;
   default_base_url: string;
+  default_web_login_url?: string;
+  requires_custom_portal_url?: boolean;
+  auth_notes_fa?: string;
 }
 
 interface Account {
@@ -83,6 +88,23 @@ interface Account {
   enabled: boolean;
 }
 
+type SymbolState =
+  | "allowed"
+  | "allowed_reserved"
+  | "allowed_stopped"
+  | "forbidden"
+  | "unknown";
+
+interface OrderBookRow {
+  number: number;
+  bid_count: number;
+  bid_volume: number;
+  bid_price: number;
+  ask_price: number;
+  ask_volume: number;
+  ask_count: number;
+}
+
 interface SymbolInfo {
   isin: string;
   symbol: string;
@@ -91,7 +113,19 @@ interface SymbolInfo {
   close_price: number;
   min_allowed_price: number;
   max_allowed_price: number;
-  state: string;
+  state: SymbolState;
+  market: string;
+  ins_code?: string | null;
+  yesterday_price: number;
+  first_price: number;
+  intraday_min: number;
+  intraday_max: number;
+  volume: number;
+  trade_count: number;
+  trade_value: number;
+  flow?: number | null;
+  y_val?: number | null;
+  order_book: OrderBookRow[];
 }
 
 interface MarketDataStatus {
@@ -202,6 +236,11 @@ interface BrokerEndpointConfig {
   remain_path?: string;
   custom_auth_header?: string | null;
   cookie_header?: string | null;
+  web_login_url?: string | null;
+  api_base_url?: string | null;
+  captcha_path?: string;
+  otp_path?: string;
+  set_cookie_path?: string;
   dry_run: boolean;
   timeout_ms: number;
 }
@@ -209,11 +248,143 @@ interface BrokerEndpointConfig {
 interface LoginAttemptResult {
   account_id: string;
   account_title: string;
+  broker: string;
   success: boolean;
   requires_captcha: boolean;
   captcha_image_base64?: string | null;
+  requires_otp: boolean;
+  otp_destination?: string | null;
+  otp_contact_point?: string | null;
   buying_power: number;
   message: string;
+}
+
+interface CaptchaChallengePayload {
+  account_id?: string | null;
+  broker: string;
+  captcha_image_base64: string;
+  detail: string;
+}
+
+interface AccountSessionStatus {
+  account_id: string;
+  has_session: boolean;
+  is_live: boolean;
+  session_url?: string | null;
+}
+
+interface BrokerWebviewEvent {
+  account_id?: string | null;
+  broker: string;
+  event: string;
+  url: string;
+  loading: boolean;
+  on_target_domain: boolean;
+}
+
+interface LoginDiagnostic {
+  id: string;
+  source: "direct_login" | "browser_login" | "capture_session" | "otp" | "captcha";
+  accountTitle?: string;
+  brokerName?: string;
+  httpStatus?: string | null;
+  url?: string | null;
+  contentType?: string | null;
+  excerpt?: string | null;
+  guidance?: string | null;
+  rawMessage: string;
+  timestamp: string;
+}
+
+function normalizeCaptchaSrc(raw?: string | null): string | null {
+  const t = raw?.trim();
+  if (!t) return null;
+  return /^data:image\//i.test(t) ? t : `data:image/png;base64,${t}`;
+}
+
+function parseLoginDiagnostic(
+  rawMessage: string,
+  source: LoginDiagnostic["source"],
+  accountTitle?: string,
+  brokerName?: string
+): LoginDiagnostic {
+  const msg = rawMessage.trim();
+  const httpMatch = msg.match(
+    /HTTP\s+(\d+)\s+از\s+(\S+)(?:\s+\(نوع پاسخ:\s*([^)]+)\))?(?:\s+—\s+(.+?))?(?:\s+\|\s+(.+))?$/
+  );
+  let httpStatus: string | null = null;
+  let url: string | null = null;
+  let contentType: string | null = null;
+  let excerpt: string | null = null;
+  let guidance: string | null = null;
+
+  if (httpMatch) {
+    httpStatus = httpMatch[1] ?? null;
+    url = httpMatch[2] ?? null;
+    contentType = httpMatch[3] ?? null;
+    excerpt = httpMatch[4]?.trim() || null;
+    guidance = httpMatch[5]?.replace(/^راهنما:\s*/, "").trim() || null;
+  } else {
+    const urlMatch = msg.match(/https?:\/\/[^\s)]+/);
+    url = urlMatch ? urlMatch[0] : null;
+    const parts = msg.split(/\s+\|\s+/);
+    if (parts.length > 1) {
+      excerpt = parts[0].trim();
+      guidance = parts.slice(1).join(" | ").replace(/^راهنما:\s*/, "").trim();
+    } else {
+      excerpt = msg;
+    }
+  }
+
+  return {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    source,
+    accountTitle,
+    brokerName,
+    httpStatus,
+    url,
+    contentType,
+    excerpt,
+    guidance,
+    rawMessage: msg,
+    timestamp: new Date().toLocaleTimeString("fa-IR"),
+  };
+}
+
+function symbolStateBadge(state?: SymbolState | string | null): {
+  label: string;
+  variant: "success" | "warning" | "danger" | "neutral";
+} {
+  switch (state) {
+    case "allowed":
+      return { label: "مجاز", variant: "success" };
+    case "allowed_reserved":
+      return { label: "مجاز-محفوظ", variant: "warning" };
+    case "allowed_stopped":
+      return { label: "مجاز-متوقف", variant: "warning" };
+    case "forbidden":
+      return { label: "ممنوع", variant: "danger" };
+    default:
+      return { label: "نامشخص", variant: "neutral" };
+  }
+}
+
+function otpContactLabel(contactPoint?: string | null): string {
+  const c = (contactPoint ?? "").toLowerCase();
+  if (c === "activeotp") return "برنامه تایید (Authenticator)";
+  if (c === "activesms") return "پیامک (SMS)";
+  return contactPoint || "کد تایید";
+}
+
+function formatCompactTradeValue(val: number): string {
+  if (!val) return "۰";
+  if (val >= 1_000_000_000_000) {
+    return `${(val / 1_000_000_000_000).toFixed(1)} همت`;
+  }
+  if (val >= 1_000_000_000) {
+    return `${(val / 1_000_000_000).toFixed(1)} میلیارد`;
+  }
+  return val.toLocaleString("fa-IR");
 }
 
 interface NtpSyncResult {
@@ -279,6 +450,11 @@ const NTP_PRESETS = [
   "time.google.com",
   "time.cloudflare.com",
 ];
+
+const toInt = (val: unknown, fallback = 0): number => {
+  const n = Number(val);
+  return Number.isFinite(n) ? Math.trunc(n) : fallback;
+};
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -360,8 +536,21 @@ export default function App() {
   const [logFilter, setLogFilter] = useState<LogFilter>("all");
   const [autoScroll, setAutoScroll] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const logContainerRef = useRef<HTMLDivElement | null>(null);
   const pendingLogsRef = useRef<OrderResult[]>([]);
+  const selectedSymbolRef = useRef<SymbolInfo | null>(null);
+  const activeSymbolKeyRef = useRef<string>("IRO1FOLD0001");
+  const quoteRequestSeqRef = useRef<number>(0);
+  const searchSeqRef = useRef<number>(0);
+  const symbolQueryRef = useRef<string>("فولاد");
+  const priceManuallyEditedRef = useRef<boolean>(false);
+  const sideRef = useRef<OrderSide>("buy");
+  const priceLockedRef = useRef<boolean>(false);
+  sideRef.current = side;
+  priceLockedRef.current = priceLocked;
+  symbolQueryRef.current = symbolQuery;
+  selectedSymbolRef.current = selectedSymbol;
 
   // Modals & Active-order inline edit state
   const [accountsModalOpen, setAccountsModalOpen] = useState(false);
@@ -376,13 +565,29 @@ export default function App() {
   const [pingingAll, setPingingAll] = useState(false);
   const [latencies, setLatencies] = useState<Record<string, LatencyResult>>({});
   const [backupText, setBackupText] = useState<string | null>(null);
+  const [sessionStatuses, setSessionStatuses] = useState<Record<string, AccountSessionStatus>>({});
+  const [loginDiagnostic, setLoginDiagnostic] = useState<LoginDiagnostic | null>(null);
   const [captchaModal, setCaptchaModal] = useState<{
     accountId: string;
     accountTitle: string;
+    broker: string;
     imageBase64?: string | null;
     detail: string;
   } | null>(null);
   const [captchaInput, setCaptchaInput] = useState("");
+  const [refreshingCaptcha, setRefreshingCaptcha] = useState(false);
+
+  const [otpModal, setOtpModal] = useState<{
+    accountId: string;
+    accountTitle: string;
+    broker: string;
+    contactPoint?: string | null;
+    destination?: string | null;
+    detail: string;
+  } | null>(null);
+  const [otpInput, setOtpInput] = useState("");
+  const [submittingOtp, setSubmittingOtp] = useState(false);
+  const [otpError, setOtpError] = useState<string | null>(null);
 
   // Add account quick modal inputs
   const [newAccTitle, setNewAccTitle] = useState("");
@@ -390,15 +595,25 @@ export default function App() {
   const [newAccBp, setNewAccBp] = useState(100_000_000);
   const [marketStatus, setMarketStatus] = useState<MarketDataStatus | null>(null);
   const [refreshingMarket, setRefreshingMarket] = useState(false);
+  const [loadingQuote, setLoadingQuote] = useState(false);
   const [browserLoginTarget, setBrowserLoginTarget] = useState<{
     broker: string;
     accountId: string | null;
     title: string;
+    currentUrl?: string;
+    loading?: boolean;
+    onTargetDomain?: boolean;
   } | null>(null);
 
   const notify = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 3200);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3400);
   };
 
   const activeAccount: Account | null = accounts[activeAccountIdx] ?? null;
@@ -431,7 +646,8 @@ export default function App() {
     return brokerConfigs.filter(
       (c) =>
         (brokerMap[c.broker]?.display_name_fa ?? c.broker).includes(q) ||
-        c.base_url.includes(q)
+        c.base_url.includes(q) ||
+        (c.web_login_url ?? "").includes(q)
     );
   }, [brokerConfigs, brokerSearch, brokerMap]);
 
@@ -451,37 +667,120 @@ export default function App() {
     }
   };
 
+  const refreshSessionStatuses = async () => {
+    try {
+      const statuses = await invoke<Record<string, AccountSessionStatus>>("get_session_statuses");
+      setSessionStatuses(statuses);
+    } catch {
+      // ignore
+    }
+  };
+
+  const fetchLiveSymbolQuote = async (target: SymbolInfo, userInitiated = false) => {
+    const reqSeq = ++quoteRequestSeqRef.current;
+    const targetIsin = target.isin;
+    activeSymbolKeyRef.current = targetIsin;
+    setLoadingQuote(true);
+    try {
+      const live = await invoke<SymbolInfo>("get_symbol_quote", {
+        insCode: target.ins_code ?? null,
+        isin: target.isin,
+      });
+      if (quoteRequestSeqRef.current !== reqSeq || activeSymbolKeyRef.current !== targetIsin) {
+        return;
+      }
+      setSelectedSymbol(live);
+      selectedSymbolRef.current = live;
+      setSymbolIsin(live.isin);
+      setSymbolName(live.symbol);
+      if (!priceLockedRef.current && !priceManuallyEditedRef.current) {
+        const autoPrice =
+          sideRef.current === "buy"
+            ? live.max_allowed_price || live.last_price || live.close_price
+            : live.min_allowed_price || live.last_price || live.close_price;
+        if (autoPrice > 0) setPrice(autoPrice);
+      }
+      if (userInitiated) {
+        notify(`مظنه لحظه‌ای «${live.symbol}» بروزرسانی شد`);
+      }
+    } catch (e) {
+      if (
+        userInitiated &&
+        quoteRequestSeqRef.current === reqSeq &&
+        activeSymbolKeyRef.current === targetIsin
+      ) {
+        notify(`خطا در استعلام لحظه‌ای نماد: ${String(e)}`);
+      }
+    } finally {
+      if (quoteRequestSeqRef.current === reqSeq) {
+        setLoadingQuote(false);
+      }
+    }
+  };
+
+  const applySymbolSelection = (s: SymbolInfo) => {
+    priceManuallyEditedRef.current = false;
+    activeSymbolKeyRef.current = s.isin;
+    setSelectedSymbol(s);
+    selectedSymbolRef.current = s;
+    setSymbolIsin(s.isin);
+    setSymbolName(s.symbol);
+    setSymbolQuery(s.symbol);
+    if (!priceLockedRef.current) {
+      const nextPrice =
+        sideRef.current === "buy"
+          ? s.max_allowed_price || s.last_price || s.close_price
+          : s.min_allowed_price || s.last_price || s.close_price;
+      if (nextPrice > 0) setPrice(nextPrice);
+    }
+    setSymbolDropdownOpen(false);
+    void fetchLiveSymbolQuote(s, false);
+  };
+
   const loadAll = async () => {
     try {
-      const [b, a, cfgs, logs, syms, mStatus, profs, savedNtp, actOrders] = await Promise.all([
-        invoke<BrokerMetadata[]>("list_brokers"),
-        invoke<Account[]>("list_accounts"),
-        invoke<BrokerEndpointConfig[]>("get_broker_configs"),
-        invoke<OrderResult[]>("list_order_logs", { limit: 150 }),
-        invoke<SymbolInfo[]>("search_symbols", { query: "" }),
-        invoke<MarketDataStatus>("get_market_status"),
-        invoke<ProfileConfig[]>("list_profiles"),
-        invoke<string>("get_ntp_server"),
-        invoke<ActiveOrder[]>("list_active_orders", { accountId: null }),
-      ]);
+      const [b, a, cfgs, logs, syms, mStatus, profs, savedNtp, actOrders, sessMap] =
+        await Promise.all([
+          invoke<BrokerMetadata[]>("list_brokers"),
+          invoke<Account[]>("list_accounts"),
+          invoke<BrokerEndpointConfig[]>("get_broker_configs"),
+          invoke<OrderResult[]>("list_order_logs", { limit: 150 }),
+          invoke<SymbolInfo[]>("search_symbols", { query: "" }),
+          invoke<MarketDataStatus>("get_market_status"),
+          invoke<ProfileConfig[]>("list_profiles"),
+          invoke<string>("get_ntp_server"),
+          invoke<ActiveOrder[]>("list_active_orders", { accountId: null }),
+          invoke<Record<string, AccountSessionStatus>>("get_session_statuses"),
+        ]);
       setBrokers(b);
       setAccounts(a);
+      setSessionStatuses(sessMap);
+      const validIds = new Set(a.map((acc) => acc.id));
+      setAssignedOrders((prev) => {
+        const entries = Object.entries(prev).filter(([id]) => validIds.has(id));
+        return entries.length === Object.keys(prev).length ? prev : Object.fromEntries(entries);
+      });
       if (a.length > 0) {
         const idx = Math.min(activeAccountIdx, a.length - 1);
         setActiveAccountIdx(idx);
         syncBarFromAccount(a[idx]);
       }
       setBrokerConfigs(cfgs);
+      if (cfgs.length > 0) {
+        if (cfgs.every((c) => !c.dry_run)) {
+          setDryRun(false);
+        } else if (cfgs.every((c) => c.dry_run)) {
+          setDryRun(true);
+        }
+      }
       setOrderLogs(logs);
       setActiveOrders(actOrders);
       setSymbols(syms);
       setMarketStatus(mStatus);
-      if (syms.length > 0 && !selectedSymbol) {
-        setSelectedSymbol(syms[0]);
-        setSymbolIsin(syms[0].isin);
-        setSymbolName(syms[0].symbol);
-        setSymbolQuery(syms[0].symbol);
-        setPrice(syms[0].max_allowed_price || syms[0].last_price);
+      if (syms.length > 0 && !selectedSymbolRef.current) {
+        const preferred =
+          syms.find((s) => s.isin === "IRO1FOLD0001" || s.symbol === "فولاد") ?? syms[0];
+        applySymbolSelection(preferred);
       }
       setProfiles(profs);
       if (profs.length > 0) setActiveProfileId(profs[0].id);
@@ -503,7 +802,7 @@ export default function App() {
       }
     }, 80);
 
-    const unlistenPromise = listen<{
+    const unlistenSchedulePromise = listen<{
       type: string;
       result?: OrderResult;
       total_sent?: number;
@@ -524,9 +823,33 @@ export default function App() {
       }
     });
 
+    const unlistenWebviewPromise = listen<BrokerWebviewEvent>("broker-webview-event", (ev) => {
+      const p = ev.payload;
+      setBrowserLoginTarget((prev) => {
+        if (!prev) return prev;
+        const brokerMatches = prev.broker === p.broker;
+        const accountMatches =
+          !prev.accountId || !p.account_id || prev.accountId === p.account_id;
+        if (!brokerMatches || !accountMatches) return prev;
+        if (p.event === "closed") {
+          return null;
+        }
+        return {
+          ...prev,
+          currentUrl: p.url || prev.currentUrl,
+          loading: p.loading,
+          onTargetDomain: p.on_target_domain,
+        };
+      });
+    });
+
     return () => {
       clearInterval(flushTimer);
-      unlistenPromise.then((fn) => fn());
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      unlistenSchedulePromise.then((fn) => fn());
+      unlistenWebviewPromise.then((fn) => fn());
     };
   }, []);
 
@@ -534,8 +857,8 @@ export default function App() {
     invoke<CommissionBreakdown>("calculate_commission", {
       isin: symbolIsin,
       side,
-      price: Number(price) || 0,
-      quantity: Number(quantity) || 0,
+      price: Math.max(0, toInt(price)),
+      quantity: Math.max(0, toInt(quantity)),
     })
       .then(setCommission)
       .catch(() => {});
@@ -548,80 +871,121 @@ export default function App() {
   }, [orderLogs, autoScroll]);
 
   const currentOrder = (): OrderRequest => ({
-    symbol_isin: symbolIsin,
-    symbol_name: symbolName,
+    symbol_isin: symbolIsin.trim(),
+    symbol_name: symbolName.trim(),
     side,
-    price: Number(price) || 0,
-    quantity: Number(quantity) || 0,
+    price: Math.max(0, toInt(price)),
+    quantity: Math.max(0, toInt(quantity)),
     validity,
     use_buying_power: false,
   });
+
+  const validateOrderInput = (ord: OrderRequest): string | null => {
+    if (!ord.symbol_isin.trim()) {
+      return "کد نماد (ISIN) نمی‌تواند خالی باشد";
+    }
+    if (ord.price <= 0) {
+      return "قیمت سفارش باید بزرگتر از صفر باشد";
+    }
+    if (ord.quantity <= 0) {
+      return "تعداد (حجم) سفارش باید بزرگتر از صفر باشد";
+    }
+    return null;
+  };
 
   const currentScheduleConfig = (): ScheduleConfig => ({
     start_time: startTime,
     end_time: endTime,
     smart_start_on_state: smartStart,
     burst_enabled: burstEnabled,
-    interval_ms: intervalUnit === "s" ? intervalValue * 1000 : intervalValue,
+    interval_ms:
+      intervalUnit === "s"
+        ? Math.max(1, toInt(intervalValue, 1)) * 1000
+        : Math.max(1, toInt(intervalValue, 100)),
     stagger_scope: staggerScope,
-    stagger_between_accounts_ms: Number(staggerMs) || 0,
+    stagger_between_accounts_ms: Math.max(0, toInt(staggerMs)),
     volume_step_mode: volumeStepMode,
-    volume_reset_after: Number(volumeResetAfter) || 50,
-    stop_after_count: Number(stopAfterCount) || 1,
+    volume_reset_after: Math.max(1, toInt(volumeResetAfter, 50)),
+    stop_after_count: Math.max(1, toInt(stopAfterCount, 1)),
     stop_after_unit: stopAfterUnit,
     stop_on_broker_accept: stopOnAccept,
     warmup_enabled: warmupEnabled,
-    warmup_before_ms: Number(warmupBeforeMs) || 3500,
+    warmup_before_ms: Math.max(100, toInt(warmupBeforeMs, 3500)),
     burst_count: 1,
     auto_start_on_allowed: smartStart,
     dry_run: dryRun,
   });
 
-  const handleSaveBarAccount = async () => {
+  const handleSaveBarAccount = async (): Promise<Account | null> => {
     if (!barUsername.trim()) {
       notify("نام کاربری را وارد کنید");
-      return;
+      return null;
     }
-    const existing = activeAccount;
-    const saved = await invoke<Account>("upsert_account", {
-      input: {
-        id: existing && existing.username === barUsername.trim() ? existing.id : undefined,
-        title:
-          existing && existing.username === barUsername.trim()
-            ? existing.title
+    try {
+      const existing = activeAccount;
+      const isSameAccount = Boolean(
+        existing &&
+          existing.broker === barBroker &&
+          existing.username === barUsername.trim()
+      );
+      const saved = await invoke<Account>("upsert_account", {
+        input: {
+          id: isSameAccount ? existing?.id : undefined,
+          title: isSameAccount
+            ? existing!.title
             : `${brokerMap[barBroker]?.platform_group ?? "حساب"} - ${barUsername.trim()}`,
-        category: existing?.category ?? "پیش‌فرض",
-        broker: barBroker,
-        username: barUsername.trim(),
-        password: barPassword,
-        buying_power: existing?.buying_power || 100_000_000,
-        enabled: true,
-      },
-    });
-    const refreshed = await invoke<Account[]>("list_accounts");
-    setAccounts(refreshed);
-    const nextIdx = refreshed.findIndex((x) => x.id === saved.id);
-    if (nextIdx >= 0) {
-      setActiveAccountIdx(nextIdx);
-      syncBarFromAccount(refreshed[nextIdx]);
+          category: isSameAccount ? existing!.category : "پیش‌فرض",
+          broker: barBroker,
+          username: barUsername.trim(),
+          password: barPassword,
+          buying_power: isSameAccount ? existing!.buying_power || 100_000_000 : 100_000_000,
+          enabled: true,
+        },
+      });
+      const refreshed = await invoke<Account[]>("list_accounts");
+      setAccounts(refreshed);
+      await refreshSessionStatuses();
+      const nextIdx = refreshed.findIndex((x) => x.id === saved.id);
+      if (nextIdx >= 0) {
+        setActiveAccountIdx(nextIdx);
+        syncBarFromAccount(refreshed[nextIdx]);
+      }
+      notify("حساب با رمزنگاری AES-256-GCM ذخیره شد");
+      return saved;
+    } catch (e) {
+      const msg = String(e);
+      setLoginDiagnostic(
+        parseLoginDiagnostic(
+          msg,
+          "direct_login",
+          undefined,
+          brokerMap[barBroker]?.display_name_fa ?? barBroker
+        )
+      );
+      notify(`خطا در ذخیره حساب: ${msg}`);
+      return null;
     }
-    notify("حساب با رمزنگاری AES-256-GCM ذخیره شد");
   };
 
   const handleDeleteActiveAccount = async () => {
     if (!activeAccount) return;
-    await invoke("delete_account", { accountId: activeAccount.id });
-    setAssignedOrders((prev) => {
-      const next = { ...prev };
-      delete next[activeAccount.id];
-      return next;
-    });
-    const refreshed = await invoke<Account[]>("list_accounts");
-    setAccounts(refreshed);
-    const idx = Math.max(0, Math.min(activeAccountIdx, refreshed.length - 1));
-    setActiveAccountIdx(idx);
-    syncBarFromAccount(refreshed[idx] ?? null);
-    notify("حساب حذف شد");
+    try {
+      await invoke("delete_account", { accountId: activeAccount.id });
+      setAssignedOrders((prev) => {
+        const next = { ...prev };
+        delete next[activeAccount.id];
+        return next;
+      });
+      const refreshed = await invoke<Account[]>("list_accounts");
+      setAccounts(refreshed);
+      await refreshSessionStatuses();
+      const idx = Math.max(0, Math.min(activeAccountIdx, refreshed.length - 1));
+      setActiveAccountIdx(idx);
+      syncBarFromAccount(refreshed[idx] ?? null);
+      notify("حساب حذف شد");
+    } catch (e) {
+      notify(`خطا در حذف حساب: ${String(e)}`);
+    }
   };
 
   const handleSwitchAccount = (delta: number) => {
@@ -635,62 +999,225 @@ export default function App() {
     ids: string[],
     manualCaptchas?: Record<string, string>
   ) => {
-    let targetIds = ids;
-    if (targetIds.length === 0) {
-      if (!barUsername.trim() || !barPassword.trim()) {
-        notify("لطفاً هم نام کاربری و هم کلمه عبور را وارد کنید");
-        return;
+    try {
+      let targetIds = ids;
+      if (targetIds.length === 0) {
+        if (!barUsername.trim() || !barPassword.trim()) {
+          notify("لطفاً هم نام کاربری و هم کلمه عبور را وارد کنید");
+          return;
+        }
+        const saved = await handleSaveBarAccount();
+        if (!saved) return;
+        targetIds = [saved.id];
       }
-      await handleSaveBarAccount();
-      const refreshed = await invoke<Account[]>("list_accounts");
-      if (refreshed.length === 0) return;
-      targetIds = [refreshed[refreshed.length - 1].id];
-    }
 
-    const res = await invoke<LoginAttemptResult[]>("batch_login", {
-      accountIds: targetIds,
-      manualCaptchas: manualCaptchas ?? null,
-    });
-    const needCaptcha = res.find((r) => r.requires_captcha);
-    if (needCaptcha) {
-      setCaptchaInput("");
-      setCaptchaModal({
-        accountId: needCaptcha.account_id,
-        accountTitle: needCaptcha.account_title,
-        imageBase64: needCaptcha.captcha_image_base64,
-        detail: needCaptcha.message,
+      const res = await invoke<LoginAttemptResult[]>("batch_login", {
+        accountIds: targetIds,
+        manualCaptchas: manualCaptchas ?? null,
       });
-    }
-    const okCount = res.filter((r) => r.success).length;
-    const firstFail = res.find((r) => !r.success);
-    const refreshed = await invoke<Account[]>("list_accounts");
-    setAccounts(refreshed);
-    if (okCount === 0 && firstFail) {
-      notify(`خطا در ورود: ${firstFail.message}`);
-    } else {
-      notify(`ورود: ${okCount} از ${res.length} حساب متصل شد`);
+
+      const needCaptcha = res.find((r) => r.requires_captcha);
+      if (needCaptcha) {
+        setCaptchaInput("");
+        setCaptchaModal({
+          accountId: needCaptcha.account_id,
+          accountTitle: needCaptcha.account_title,
+          broker: needCaptcha.broker,
+          imageBase64: needCaptcha.captcha_image_base64,
+          detail: needCaptcha.message,
+        });
+      }
+
+      const needOtp = res.find((r) => r.requires_otp);
+      if (needOtp) {
+        setOtpInput("");
+        setOtpError(null);
+        setOtpModal({
+          accountId: needOtp.account_id,
+          accountTitle: needOtp.account_title,
+          broker: needOtp.broker,
+          contactPoint: needOtp.otp_contact_point,
+          destination: needOtp.otp_destination,
+          detail: needOtp.message,
+        });
+      }
+
+      const okCount = res.filter((r) => r.success).length;
+      const firstHardFail = res.find(
+        (r) => !r.success && !r.requires_captcha && !r.requires_otp
+      );
+      const [refreshed, statuses] = await Promise.all([
+        invoke<Account[]>("list_accounts"),
+        invoke<Record<string, AccountSessionStatus>>("get_session_statuses"),
+      ]);
+      setAccounts(refreshed);
+      setSessionStatuses(statuses);
+      if (refreshed.length > 0 && targetIds.length === 1) {
+        const idx = refreshed.findIndex((a) => a.id === targetIds[0]);
+        if (idx >= 0) {
+          setActiveAccountIdx(idx);
+          syncBarFromAccount(refreshed[idx]);
+        }
+      }
+
+      if (firstHardFail) {
+        const brokerName = brokerMap[firstHardFail.broker]?.display_name_fa ?? firstHardFail.broker;
+        setLoginDiagnostic(
+          parseLoginDiagnostic(
+            firstHardFail.message,
+            "direct_login",
+            firstHardFail.account_title,
+            brokerName
+          )
+        );
+        notify(`خطا در ورود: ${firstHardFail.message}`);
+      } else if (okCount > 0) {
+        setLoginDiagnostic(null);
+        notify(`ورود: ${okCount} از ${res.length} حساب متصل شد`);
+      } else if (needCaptcha) {
+        notify("لطفاً کد امنیتی (کپچا) را در پنجره بازشده وارد کنید");
+      } else if (needOtp) {
+        notify("لطفاً کد تایید دو مرحله‌ای (OTP) را وارد کنید");
+      }
+    } catch (e) {
+      const raw = String(e);
+      setLoginDiagnostic(
+        parseLoginDiagnostic(
+          raw,
+          "direct_login",
+          activeAccount?.title,
+          brokerMap[barBroker]?.display_name_fa ?? barBroker
+        )
+      );
+      notify(`خطا در ورود: ${raw}`);
     }
   };
 
-  const handleLogoutActive = async () => {
-    if (!activeAccount) return;
-    await invoke("logout_account", { accountId: activeAccount.id });
-    const refreshed = await invoke<Account[]>("list_accounts");
-    setAccounts(refreshed);
-    notify(`نشست ${activeAccount.title} بسته شد`);
+  const handleRefreshCaptcha = async () => {
+    if (!captchaModal) return;
+    setRefreshingCaptcha(true);
+    try {
+      const challenge = await invoke<CaptchaChallengePayload>("fetch_broker_captcha", {
+        accountId: captchaModal.accountId || null,
+        brokerId: captchaModal.broker,
+      });
+      setCaptchaInput("");
+      setCaptchaModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              imageBase64: challenge.captcha_image_base64,
+              detail: challenge.detail,
+            }
+          : null
+      );
+    } catch (e) {
+      const raw = String(e);
+      setLoginDiagnostic(
+        parseLoginDiagnostic(
+          raw,
+          "captcha",
+          captchaModal.accountTitle,
+          brokerMap[captchaModal.broker]?.display_name_fa ?? captchaModal.broker
+        )
+      );
+      notify(`خطا در دریافت کپچا: ${raw}`);
+    } finally {
+      setRefreshingCaptcha(false);
+    }
+  };
+
+  const handleSubmitOtp = async () => {
+    if (!otpModal || !otpInput.trim()) return;
+    setSubmittingOtp(true);
+    setOtpError(null);
+    try {
+      const res = await invoke<LoginAttemptResult>("submit_broker_otp", {
+        accountId: otpModal.accountId,
+        otpCode: otpInput.trim(),
+      });
+      if (res.success) {
+        setOtpModal(null);
+        setOtpInput("");
+        setLoginDiagnostic(null);
+        const [refreshed, statuses] = await Promise.all([
+          invoke<Account[]>("list_accounts"),
+          invoke<Record<string, AccountSessionStatus>>("get_session_statuses"),
+        ]);
+        setAccounts(refreshed);
+        setSessionStatuses(statuses);
+        notify(res.message);
+      } else if (res.requires_captcha) {
+        setOtpModal(null);
+        setCaptchaInput("");
+        setCaptchaModal({
+          accountId: res.account_id,
+          accountTitle: res.account_title,
+          broker: res.broker,
+          imageBase64: res.captcha_image_base64,
+          detail: res.message,
+        });
+      } else {
+        setOtpError(res.message);
+      }
+    } catch (e) {
+      const raw = String(e);
+      setOtpError(raw);
+      setLoginDiagnostic(
+        parseLoginDiagnostic(
+          raw,
+          "otp",
+          otpModal.accountTitle,
+          brokerMap[otpModal.broker]?.display_name_fa ?? otpModal.broker
+        )
+      );
+    } finally {
+      setSubmittingOtp(false);
+    }
+  };
+
+  const handleLogoutAccount = async (target?: Account | null) => {
+    const acc = target ?? activeAccount;
+    if (!acc) return;
+    try {
+      await invoke("logout_account", { accountId: acc.id });
+      const [refreshed, statuses] = await Promise.all([
+        invoke<Account[]>("list_accounts"),
+        invoke<Record<string, AccountSessionStatus>>("get_session_statuses"),
+      ]);
+      setAccounts(refreshed);
+      setSessionStatuses(statuses);
+      notify(`نشست ${acc.title} بسته شد`);
+    } catch (e) {
+      notify(`خطا در بستن نشست: ${String(e)}`);
+    }
   };
 
   const handleOpenBrowserLogin = async (targetAccount?: Account | null) => {
     const broker = targetAccount?.broker ?? barBroker;
     const accountId =
-      targetAccount?.id ?? (activeAccount?.broker === barBroker ? activeAccount.id : null);
-    const title = brokerMap[broker]?.display_name_fa ?? broker;
+      targetAccount?.id ??
+      (activeAccount?.broker === barBroker && activeAccount.username === barUsername.trim()
+        ? activeAccount.id
+        : null);
+    const title = targetAccount?.title
+      ? `${targetAccount.title} (${brokerMap[broker]?.display_name_fa ?? broker})`
+      : brokerMap[broker]?.display_name_fa ?? broker;
     try {
       await invoke("open_broker_login_window", { broker, accountId });
-      setBrowserLoginTarget({ broker, accountId, title });
+      setBrowserLoginTarget({ broker, accountId, title, loading: true });
       notify(`مرورگر ورود ${title} باز شد`);
     } catch (e) {
-      notify(`خطا در باز کردن مرورگر: ${String(e)}`);
+      const raw = String(e);
+      setLoginDiagnostic(
+        parseLoginDiagnostic(
+          raw,
+          "browser_login",
+          targetAccount?.title ?? activeAccount?.title,
+          brokerMap[broker]?.display_name_fa ?? broker
+        )
+      );
+      notify(`خطا در باز کردن مرورگر: ${raw}`);
     }
   };
 
@@ -703,11 +1230,20 @@ export default function App() {
         username: barUsername.trim() || null,
       });
       setBrowserLoginTarget(null);
-      setDryRun(false);
+      setLoginDiagnostic(null);
       await loadAll();
-      notify(`${res.message} — حالت ارسال واقعی (Live) فعال شد`);
+      notify(`${res.message} (${res.account_title})`);
     } catch (e) {
-      notify(String(e));
+      const raw = String(e);
+      setLoginDiagnostic(
+        parseLoginDiagnostic(
+          raw,
+          "capture_session",
+          browserLoginTarget.title,
+          brokerMap[browserLoginTarget.broker]?.display_name_fa ?? browserLoginTarget.broker
+        )
+      );
+      notify(`خطا در دریافت نشست مرورگر: ${raw}`);
     }
   };
 
@@ -731,9 +1267,15 @@ export default function App() {
   const handleRefreshMarketData = async () => {
     setRefreshingMarket(true);
     try {
-      const [syms, st] = await invoke<[SymbolInfo[], MarketDataStatus]>("refresh_market_data");
-      setSymbols(syms);
+      const [, st] = await invoke<[SymbolInfo[], MarketDataStatus]>("refresh_market_data");
+      const ranked = await invoke<SymbolInfo[]>("search_symbols", {
+        query: symbolQueryRef.current,
+      });
+      setSymbols(ranked);
       setMarketStatus(st);
+      if (selectedSymbolRef.current) {
+        void fetchLiveSymbolQuote(selectedSymbolRef.current, false);
+      }
       if (st.is_live) {
         notify(`${st.total_symbols.toLocaleString("fa-IR")} نماد و قیمت آنلاین دریافت شد`);
       } else {
@@ -805,18 +1347,26 @@ export default function App() {
   };
 
   const handleSearchSymbols = async (q: string) => {
+    const seq = ++searchSeqRef.current;
     setSymbolQuery(q);
     setSymbolDropdownOpen(true);
-    const list = await invoke<SymbolInfo[]>("search_symbols", { query: q });
-    setSymbols(list);
+    try {
+      const list = await invoke<SymbolInfo[]>("search_symbols", { query: q });
+      if (searchSeqRef.current === seq) {
+        setSymbols(list);
+      }
+    } catch {
+      // ignore transient search error
+    }
   };
 
   const handleCalcMaxQty = async () => {
     const bp = activeAccount?.buying_power || 100_000_000;
+    const p = Math.max(1, toInt(price, 1));
     const maxQty = await invoke<number>("max_affordable_quantity", {
       isin: symbolIsin,
       buyingPower: bp,
-      price: Number(price) || 1,
+      price: p,
     });
     setQuantity(maxQty);
     notify(`حداکثر حجم قابل خرید با قدرت خرید فعال: ${maxQty.toLocaleString("fa-IR")} سهم`);
@@ -828,6 +1378,11 @@ export default function App() {
       return;
     }
     const ord = currentOrder();
+    const err = validateOrderInput(ord);
+    if (err) {
+      notify(err);
+      return;
+    }
     setAssignedOrders((prev) => ({ ...prev, [activeAccount.id]: ord }));
     notify(`سفارش ${ord.symbol_name} برای «${activeAccount.title}» تنظیم شد`);
   };
@@ -838,6 +1393,11 @@ export default function App() {
       return;
     }
     const base = currentOrder();
+    const err = validateOrderInput(base);
+    if (err) {
+      notify(err);
+      return;
+    }
     const next: Record<string, OrderRequest> = {};
     for (const acc of accounts) {
       next[acc.id] = { ...base, use_buying_power: byBuyingPower };
@@ -863,14 +1423,30 @@ export default function App() {
       notify("ابتدا حداقل یک حساب اضافه یا تنظیم کنید");
       return;
     }
+    const ord = currentOrder();
+    const ordErr = validateOrderInput(ord);
+    if (ordErr) {
+      notify(ordErr);
+      return;
+    }
+    for (const id of targetIds) {
+      const assigned = assignedOrders[id];
+      if (assigned) {
+        const assignedErr = validateOrderInput(assigned);
+        if (assignedErr) {
+          notify(assignedErr);
+          return;
+        }
+      }
+    }
     try {
       const res = await invoke<OrderResult[]>("fire_orders_once", {
         accountIds: targetIds,
-        order: currentOrder(),
+        order: ord,
         accountOrders: assignedOrders,
         dryRun,
         staggerScope,
-        staggerMs: Number(staggerMs) || 0,
+        staggerMs: Math.max(0, toInt(staggerMs)),
       });
       await refreshActiveOrders();
       notify(`ارسال یکباره انجام شد (${res.length} سفارش)`);
@@ -895,12 +1471,28 @@ export default function App() {
       notify("ابتدا حداقل یک حساب اضافه کنید");
       return;
     }
+    const ord = currentOrder();
+    const ordErr = validateOrderInput(ord);
+    if (ordErr) {
+      notify(ordErr);
+      return;
+    }
+    for (const id of targetIds) {
+      const assigned = assignedOrders[id];
+      if (assigned) {
+        const assignedErr = validateOrderInput(assigned);
+        if (assignedErr) {
+          notify(assignedErr);
+          return;
+        }
+      }
+    }
     try {
       setRunningSchedule(true);
       setAppStatusText("زمان‌بندی فعال");
       await invoke("start_schedule", {
         accountIds: targetIds,
-        order: currentOrder(),
+        order: ord,
         accountOrders: assignedOrders,
         config: currentScheduleConfig(),
       });
@@ -951,11 +1543,21 @@ export default function App() {
   };
 
   const handleSaveOrderEdit = async (orderId: string) => {
+    const newPrice = toInt(editOrderPrice);
+    const newQuantity = toInt(editOrderQty);
+    if (newPrice <= 0) {
+      notify("قیمت جدید باید بزرگتر از صفر باشد");
+      return;
+    }
+    if (newQuantity <= 0) {
+      notify("حجم جدید باید بزرگتر از صفر باشد");
+      return;
+    }
     try {
       await invoke<ActiveOrder>("edit_active_order", {
         orderId,
-        newPrice: Number(editOrderPrice),
-        newQuantity: Number(editOrderQty),
+        newPrice,
+        newQuantity,
       });
       setEditingOrderId(null);
       await refreshActiveOrders();
@@ -1138,7 +1740,8 @@ export default function App() {
                   activeAccount &&
                     activeAccount.broker === barBroker &&
                     activeAccount.username === barUsername.trim() &&
-                    barPassword.trim()
+                    barPassword.trim() &&
+                    barPassword === activeAccount.password
                     ? [activeAccount.id]
                     : []
                 )
@@ -1156,7 +1759,7 @@ export default function App() {
               <Globe size={13} className="text-[var(--accent-fg)]" />
               ورود واقعی (مرورگر)
             </Button>
-            <Button variant="alchemy" size="sm" onClick={handleLogoutActive}>
+            <Button variant="alchemy" size="sm" onClick={() => handleLogoutAccount(null)}>
               <LogOut size={13} />
               خروج
             </Button>
@@ -1165,9 +1768,28 @@ export default function App() {
 
         {browserLoginTarget && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs">
-            <span className="font-medium text-[var(--accent-fg)]">
-              پنجره مرورگر کارگزاری برای «{browserLoginTarget.title}» باز است — پس از تکمیل ورود (و وارد کردن کپچا/کد پیامکی)، دکمه زیر را بزنید:
-            </span>
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <span className="font-medium text-[var(--accent-fg)]">
+                مرورگر کارگزاری «{browserLoginTarget.title}» باز است
+              </span>
+              <Badge variant={browserLoginTarget.loading ? "warning" : "success"}>
+                {browserLoginTarget.loading ? "در حال بارگذاری..." : "آماده"}
+              </Badge>
+              {browserLoginTarget.onTargetDomain !== undefined && (
+                <Badge variant={browserLoginTarget.onTargetDomain ? "success" : "neutral"}>
+                  {browserLoginTarget.onTargetDomain ? "روی دامنه کارگزاری" : "در حال هدایت SSO"}
+                </Badge>
+              )}
+              {browserLoginTarget.currentUrl && (
+                <span
+                  dir="ltr"
+                  className="max-w-xs truncate rounded border border-[var(--accent-border)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--fg-muted)]"
+                  title={browserLoginTarget.currentUrl}
+                >
+                  {browserLoginTarget.currentUrl}
+                </span>
+              )}
+            </div>
             <div className="flex items-center gap-1.5">
               <Button variant="primary" size="sm" onClick={handleCaptureBrowserSession}>
                 <Check size={13} /> دریافت نشست و اتصال واقعی
@@ -1183,6 +1805,84 @@ export default function App() {
           </div>
         )}
 
+        {loginDiagnostic && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-start justify-between gap-2 border-t border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--fg)]"
+          >
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <AlertTriangle size={14} className="shrink-0 text-[var(--danger-fg)]" />
+                <span className="font-bold text-[var(--danger-fg)]">
+                  خطای احراز هویت
+                  {loginDiagnostic.brokerName ? ` (${loginDiagnostic.brokerName})` : ""}
+                  {loginDiagnostic.accountTitle ? ` — ${loginDiagnostic.accountTitle}` : ""}
+                </span>
+                {loginDiagnostic.httpStatus && (
+                  <span
+                    dir="ltr"
+                    className="rounded border border-[var(--danger-border)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[var(--danger-fg)]"
+                  >
+                    HTTP {loginDiagnostic.httpStatus}
+                  </span>
+                )}
+                {loginDiagnostic.contentType && (
+                  <span
+                    dir="ltr"
+                    className="rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--fg-muted)]"
+                  >
+                    {loginDiagnostic.contentType}
+                  </span>
+                )}
+                {loginDiagnostic.url && (
+                  <span
+                    dir="ltr"
+                    className="max-w-sm truncate rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--fg-muted)]"
+                    title={loginDiagnostic.url}
+                  >
+                    {loginDiagnostic.url}
+                  </span>
+                )}
+                <span className="text-[10px] text-[var(--fg-subtle)]">
+                  ({loginDiagnostic.timestamp})
+                </span>
+              </div>
+              {loginDiagnostic.excerpt && (
+                <p className="text-[11px] text-[var(--fg)] break-words">
+                  {loginDiagnostic.excerpt}
+                </p>
+              )}
+              {loginDiagnostic.guidance && (
+                <p className="text-[11px] font-medium text-[var(--alchemy-fg)]">
+                  راهنما: {loginDiagnostic.guidance}
+                </p>
+              )}
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <Button
+                variant="secondary"
+                size="sm"
+                className="h-7"
+                onClick={() => {
+                  navigator.clipboard?.writeText(loginDiagnostic.rawMessage);
+                  notify("جزئیات خطا در کلیپ‌بورد کپی شد");
+                }}
+              >
+                <Copy size={12} /> کپی جزئیات
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7"
+                aria-label="بستن خطای ورود"
+                onClick={() => setLoginDiagnostic(null)}
+              >
+                <X size={13} />
+              </Button>
+            </div>
+          </div>
+        )}
+
         {/* ROW 1b: Status, Profile, Active Orders Shortcut & Theme Toggle Sub-bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-soft)] bg-[var(--surface-alt)] px-3 py-1.5 text-xs">
           <div className="flex flex-wrap items-center gap-3">
@@ -1191,17 +1891,17 @@ export default function App() {
               <Badge
                 variant={
                   activeAccount?.is_logged_in
-                    ? dryRun
-                      ? "warning"
-                      : "success"
+                    ? sessionStatuses[activeAccount.id]?.is_live
+                      ? "success"
+                      : "warning"
                     : "neutral"
                 }
               >
                 {activeAccount
                   ? activeAccount.is_logged_in
-                    ? dryRun
-                      ? `متصل شبیه‌ساز (${activeAccount.title})`
-                      : `متصل واقعی (${activeAccount.title})`
+                    ? sessionStatuses[activeAccount.id]?.is_live
+                      ? `متصل واقعی (${activeAccount.title})`
+                      : `متصل شبیه‌ساز (${activeAccount.title})`
                     : `خارج (${activeAccount.title})`
                   : "بدون حساب فعال"}
               </Badge>
@@ -1341,7 +2041,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="p-3 space-y-2 text-xs">
+            <div className="p-3 space-y-2 text-xs max-h-[430px] overflow-y-auto">
               <div className="grid grid-cols-12 items-center gap-2">
                 <label className="col-span-4 text-[var(--fg-muted)]">نوع سفارش:</label>
                 <div className="col-span-8 grid grid-cols-2 gap-1.5">
@@ -1375,29 +2075,21 @@ export default function App() {
                       className="h-8"
                     />
                     {symbolDropdownOpen && symbols.length > 0 && (
-                      <div className="absolute right-0 left-0 top-9 z-30 max-h-60 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)] shadow-xl">
-                        {symbols.slice(0, 40).map((s) => (
+                      <div className="absolute right-0 left-0 top-9 z-30 max-h-64 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)] shadow-xl">
+                        {symbols.slice(0, 120).map((s) => (
                           <button
                             key={s.isin}
                             type="button"
-                            onMouseDown={() => {
-                              setSelectedSymbol(s);
-                              setSymbolIsin(s.isin);
-                              setSymbolName(s.symbol);
-                              setSymbolQuery(s.symbol);
-                              if (!priceLocked) {
-                                setPrice(
-                                  side === "buy"
-                                    ? s.max_allowed_price || s.last_price
-                                    : s.min_allowed_price || s.last_price
-                                );
-                              }
-                              setSymbolDropdownOpen(false);
-                            }}
+                            onMouseDown={() => applySymbolSelection(s)}
                             className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-xs hover:bg-[var(--surface-hover)] cursor-pointer text-right"
                           >
-                            <div className="min-w-0">
-                              <span className="font-semibold text-[var(--fg)]">{s.symbol}</span>{" "}
+                            <div className="min-w-0 flex items-center gap-1.5">
+                              <span className="font-semibold text-[var(--fg)]">{s.symbol}</span>
+                              {s.market && (
+                                <span className="rounded bg-[var(--surface-alt)] px-1 py-0.5 text-[9px] text-[var(--fg-muted)]">
+                                  {s.market}
+                                </span>
+                              )}
                               <span className="text-[10px] text-[var(--fg-subtle)] truncate">
                                 {s.company_name}
                               </span>
@@ -1432,7 +2124,7 @@ export default function App() {
                     dir="ltr"
                     className="h-8 flex-1 tabular-nums"
                     value={quantity}
-                    onChange={(e) => setQuantity(Math.max(0, Number(e.target.value)))}
+                    onChange={(e) => setQuantity(Math.max(0, toInt(e.target.value)))}
                   />
                   <Button
                     variant="secondary"
@@ -1473,7 +2165,10 @@ export default function App() {
                     disabled={priceLocked}
                     className="h-8 flex-1 tabular-nums"
                     value={price}
-                    onChange={(e) => setPrice(Math.max(0, Number(e.target.value)))}
+                    onChange={(e) => {
+                      priceManuallyEditedRef.current = true;
+                      setPrice(Math.max(0, toInt(e.target.value)));
+                    }}
                   />
                   <Button
                     variant={priceLocked ? "alchemy" : "secondary"}
@@ -1487,9 +2182,12 @@ export default function App() {
                   <Button
                     variant="secondary"
                     size="icon"
-                    onClick={() =>
-                      selectedSymbol && setPrice(selectedSymbol.max_allowed_price)
-                    }
+                    onClick={() => {
+                      if (selectedSymbol) {
+                        priceManuallyEditedRef.current = true;
+                        setPrice(selectedSymbol.max_allowed_price);
+                      }
+                    }}
                     title="تنظیم روی سقف مجاز"
                     aria-label="سقف مجاز"
                   >
@@ -1498,9 +2196,12 @@ export default function App() {
                   <Button
                     variant="secondary"
                     size="icon"
-                    onClick={() =>
-                      selectedSymbol && setPrice(selectedSymbol.min_allowed_price)
-                    }
+                    onClick={() => {
+                      if (selectedSymbol) {
+                        priceManuallyEditedRef.current = true;
+                        setPrice(selectedSymbol.min_allowed_price);
+                      }
+                    }}
                     title="تنظیم روی کف مجاز"
                     aria-label="کف مجاز"
                   >
@@ -1558,16 +2259,159 @@ export default function App() {
 
               <div className="grid grid-cols-12 items-center gap-2">
                 <label className="col-span-4 text-[var(--fg-muted)]">وضعیت نماد:</label>
-                <div className="col-span-8 flex items-center justify-between rounded-lg border border-[var(--border-soft)] bg-[var(--surface-alt)] px-3 py-1.5 text-[11px]">
-                  <Badge variant="success">مجاز</Badge>
-                  {selectedSymbol && (
-                    <span className="text-[var(--fg-muted)] tabular-nums">
-                      بازه: {selectedSymbol.min_allowed_price.toLocaleString("fa-IR")} تا{" "}
-                      {selectedSymbol.max_allowed_price.toLocaleString("fa-IR")}
-                    </span>
-                  )}
+                <div className="col-span-8 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--surface-alt)] px-2.5 py-1 text-[11px]">
+                  <div className="flex items-center gap-1.5">
+                    {(() => {
+                      const st = symbolStateBadge(selectedSymbol?.state);
+                      return <Badge variant={st.variant}>{st.label}</Badge>;
+                    })()}
+                    {selectedSymbol?.market && (
+                      <Badge variant="neutral">{selectedSymbol.market}</Badge>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {selectedSymbol && (
+                      <span className="text-[var(--fg-muted)] tabular-nums">
+                        آستانه: {selectedSymbol.min_allowed_price.toLocaleString("fa-IR")} تا{" "}
+                        {selectedSymbol.max_allowed_price.toLocaleString("fa-IR")}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      disabled={!selectedSymbol || loadingQuote}
+                      onClick={() => selectedSymbol && fetchLiveSymbolQuote(selectedSymbol, true)}
+                      title="استعلام لحظه‌ای قیمت و مظنه (GetClosingPriceInfo / GetBestLimits)"
+                      aria-label="استعلام لحظه‌ای قیمت و مظنه"
+                      className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 text-[10px] text-[var(--accent-fg)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw size={10} className={loadingQuote ? "animate-spin" : ""} />
+                      مظنه لحظه‌ای
+                    </button>
+                  </div>
                 </div>
               </div>
+
+              {selectedSymbol && (
+                <div className="space-y-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--surface-alt)] p-2 text-[11px]">
+                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 text-center">
+                    <div className="rounded border border-[var(--border-soft)] bg-[var(--surface)] px-1.5 py-1">
+                      <div className="text-[9px] text-[var(--fg-subtle)]">آخرین</div>
+                      <div className="font-mono font-bold tabular-nums text-[var(--fg)]">
+                        {selectedSymbol.last_price.toLocaleString("fa-IR")}
+                      </div>
+                    </div>
+                    <div className="rounded border border-[var(--border-soft)] bg-[var(--surface)] px-1.5 py-1">
+                      <div className="text-[9px] text-[var(--fg-subtle)]">پایانی</div>
+                      <div className="font-mono font-semibold tabular-nums text-[var(--fg)]">
+                        {selectedSymbol.close_price.toLocaleString("fa-IR")}
+                      </div>
+                    </div>
+                    <div className="rounded border border-[var(--border-soft)] bg-[var(--surface)] px-1.5 py-1">
+                      <div className="text-[9px] text-[var(--fg-subtle)]">دیروز</div>
+                      <div className="font-mono tabular-nums text-[var(--fg-muted)]">
+                        {selectedSymbol.yesterday_price.toLocaleString("fa-IR")}
+                      </div>
+                    </div>
+                    <div className="rounded border border-[var(--border-soft)] bg-[var(--surface)] px-1.5 py-1">
+                      <div className="text-[9px] text-[var(--fg-subtle)]">اولین</div>
+                      <div className="font-mono tabular-nums text-[var(--fg-muted)]">
+                        {selectedSymbol.first_price.toLocaleString("fa-IR")}
+                      </div>
+                    </div>
+                    <div className="rounded border border-[var(--border-soft)] bg-[var(--surface)] px-1.5 py-1">
+                      <div className="text-[9px] text-[var(--fg-subtle)]">بازه روز</div>
+                      <div className="font-mono text-[10px] tabular-nums text-[var(--fg-muted)]">
+                        {selectedSymbol.intraday_min.toLocaleString("fa-IR")}–
+                        {selectedSymbol.intraday_max.toLocaleString("fa-IR")}
+                      </div>
+                    </div>
+                    <div className="rounded border border-[var(--border-soft)] bg-[var(--surface)] px-1.5 py-1">
+                      <div className="text-[9px] text-[var(--fg-subtle)]">حجم / ارزش</div>
+                      <div className="font-mono text-[10px] tabular-nums text-[var(--alchemy-fg)]">
+                        {formatCompactTradeValue(selectedSymbol.volume)} ·{" "}
+                        {formatCompactTradeValue(selectedSymbol.trade_value)}
+                      </div>
+                    </div>
+                  </div>
+
+                  {selectedSymbol.order_book && selectedSymbol.order_book.length > 0 && (
+                    <div className="overflow-hidden rounded border border-[var(--border-soft)] bg-[var(--surface)]">
+                      <table className="w-full text-center text-[10px] tabular-nums">
+                        <thead className="bg-[var(--surface-alt)] text-[var(--fg-subtle)]">
+                          <tr>
+                            <th className="py-0.5 px-1">تعداد</th>
+                            <th className="py-0.5 px-1">حجم خرید</th>
+                            <th className="py-0.5 px-1 text-[var(--accent-fg)]">قیمت خرید</th>
+                            <th className="py-0.5 px-1 text-[var(--danger-fg)]">قیمت فروش</th>
+                            <th className="py-0.5 px-1">حجم فروش</th>
+                            <th className="py-0.5 px-1">تعداد</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[var(--border-soft)]">
+                          {selectedSymbol.order_book.slice(0, 5).map((row) => (
+                            <tr key={row.number} className="hover:bg-[var(--surface-hover)]">
+                              <td className="py-0.5 px-1 text-[var(--fg-muted)]">
+                                {row.bid_count.toLocaleString("fa-IR")}
+                              </td>
+                              <td className="py-0.5 px-1 text-[var(--fg)]">
+                                {row.bid_volume.toLocaleString("fa-IR")}
+                              </td>
+                              <td className="py-0.5 px-1">
+                                {row.bid_price > 0 ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (priceLocked) {
+                                        notify("قفل قیمت فعال است؛ ابتدا قفل را باز کنید");
+                                        return;
+                                      }
+                                      priceManuallyEditedRef.current = true;
+                                      setPrice(row.bid_price);
+                                    }}
+                                    className="w-full rounded px-1 font-mono font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                                    title="انتخاب قیمت خرید"
+                                  >
+                                    {row.bid_price.toLocaleString("fa-IR")}
+                                  </button>
+                                ) : (
+                                  "—"
+                                )}
+                              </td>
+                              <td className="py-0.5 px-1">
+                                {row.ask_price > 0 ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (priceLocked) {
+                                        notify("قفل قیمت فعال است؛ ابتدا قفل را باز کنید");
+                                        return;
+                                      }
+                                      priceManuallyEditedRef.current = true;
+                                      setPrice(row.ask_price);
+                                    }}
+                                    className="w-full rounded px-1 font-mono font-semibold text-[var(--danger-fg)] hover:bg-[var(--danger-soft)] cursor-pointer"
+                                    title="انتخاب قیمت فروش"
+                                  >
+                                    {row.ask_price.toLocaleString("fa-IR")}
+                                  </button>
+                                ) : (
+                                  "—"
+                                )}
+                              </td>
+                              <td className="py-0.5 px-1 text-[var(--fg)]">
+                                {row.ask_volume.toLocaleString("fa-IR")}
+                              </td>
+                              <td className="py-0.5 px-1 text-[var(--fg-muted)]">
+                                {row.ask_count.toLocaleString("fa-IR")}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </section>
 
@@ -1684,7 +2528,7 @@ export default function App() {
                     dir="ltr"
                     className="h-8 flex-1 tabular-nums"
                     value={intervalValue}
-                    onChange={(e) => setIntervalValue(Math.max(1, Number(e.target.value)))}
+                    onChange={(e) => setIntervalValue(Math.max(1, toInt(e.target.value, 1)))}
                   />
                   <Select
                     className="w-28"
@@ -1713,7 +2557,7 @@ export default function App() {
                     dir="ltr"
                     className="h-8 flex-1 tabular-nums"
                     value={staggerMs}
-                    onChange={(e) => setStaggerMs(Math.max(0, Number(e.target.value)))}
+                    onChange={(e) => setStaggerMs(Math.max(0, toInt(e.target.value)))}
                   />
                   <span className="text-[11px] text-[var(--fg-muted)] whitespace-nowrap">میلی ثانیه</span>
                 </div>
@@ -1737,7 +2581,7 @@ export default function App() {
                     dir="ltr"
                     className="h-8 w-20 tabular-nums"
                     value={volumeResetAfter}
-                    onChange={(e) => setVolumeResetAfter(Math.max(1, Number(e.target.value)))}
+                    onChange={(e) => setVolumeResetAfter(Math.max(1, toInt(e.target.value, 1)))}
                   />
                 </div>
               </div>
@@ -1750,7 +2594,7 @@ export default function App() {
                     dir="ltr"
                     className="h-8 flex-1 tabular-nums"
                     value={stopAfterCount}
-                    onChange={(e) => setStopAfterCount(Math.max(1, Number(e.target.value)))}
+                    onChange={(e) => setStopAfterCount(Math.max(1, toInt(e.target.value, 1)))}
                   />
                   <Select
                     className="w-28"
@@ -1792,7 +2636,7 @@ export default function App() {
                     dir="ltr"
                     className="h-8 flex-1 tabular-nums"
                     value={warmupBeforeMs}
-                    onChange={(e) => setWarmupBeforeMs(Math.max(100, Number(e.target.value)))}
+                    onChange={(e) => setWarmupBeforeMs(Math.max(100, toInt(e.target.value, 100)))}
                   />
                   <span className="text-[11px] text-[var(--fg-muted)] whitespace-nowrap">
                     میلی ثانیه قبل از شروع
@@ -1984,7 +2828,7 @@ export default function App() {
 
         <div className="flex items-center gap-2">
           <span className="text-[var(--fg-muted)]">نسخه:</span>
-          <Badge variant="alchemy">0.4.0</Badge>
+          <Badge variant="alchemy">0.5.0</Badge>
         </div>
       </footer>
 
@@ -2058,7 +2902,7 @@ export default function App() {
                   type="number"
                   dir="ltr"
                   value={newAccBp}
-                  onChange={(e) => setNewAccBp(Number(e.target.value))}
+                  onChange={(e) => setNewAccBp(Math.max(0, toInt(e.target.value)))}
                   placeholder="قدرت خرید"
                   className="h-8 tabular-nums"
                 />
@@ -2070,20 +2914,31 @@ export default function App() {
                       notify("عنوان حساب را وارد کنید");
                       return;
                     }
-                    await invoke("upsert_account", {
-                      input: {
-                        title: newAccTitle.trim(),
-                        category: newAccCat.trim() || "پیش‌فرض",
-                        broker: barBroker,
-                        username: barUsername.trim() || `user_${accounts.length + 1}`,
-                        password: barPassword || "demo",
-                        buying_power: newAccBp,
-                        enabled: true,
-                      },
-                    });
-                    setNewAccTitle("");
-                    await loadAll();
-                    notify("حساب اضافه شد");
+                    try {
+                      const saved = await invoke<Account>("upsert_account", {
+                        input: {
+                          title: newAccTitle.trim(),
+                          category: newAccCat.trim() || "پیش‌فرض",
+                          broker: barBroker,
+                          username: barUsername.trim() || `user_${accounts.length + 1}`,
+                          password: barPassword || "demo",
+                          buying_power: newAccBp,
+                          enabled: true,
+                        },
+                      });
+                      setNewAccTitle("");
+                      const refreshed = await invoke<Account[]>("list_accounts");
+                      setAccounts(refreshed);
+                      await refreshSessionStatuses();
+                      const nextIdx = refreshed.findIndex((x) => x.id === saved.id);
+                      if (nextIdx >= 0) {
+                        setActiveAccountIdx(nextIdx);
+                        syncBarFromAccount(refreshed[nextIdx]);
+                      }
+                      notify("حساب اضافه شد");
+                    } catch (e) {
+                      notify(`خطا در افزودن حساب: ${String(e)}`);
+                    }
                   }}
                 >
                   <Plus size={13} /> افزودن سریع
@@ -2096,6 +2951,7 @@ export default function App() {
                     <tr>
                       <th className="p-2 text-right">عنوان</th>
                       <th className="p-2 text-right">کارگزاری</th>
+                      <th className="p-2 text-right">وضعیت نشست</th>
                       <th className="p-2 text-right">قدرت خرید</th>
                       <th className="p-2 text-right">سفارش تنظیم‌شده</th>
                       <th className="p-2 text-right">سفارش‌های باز</th>
@@ -2107,6 +2963,7 @@ export default function App() {
                       const accOpenCount = activeOrders.filter(
                         (o) => o.account_id === acc.id && o.status === "open"
                       ).length;
+                      const accSess = sessionStatuses[acc.id];
                       return (
                         <tr key={acc.id} className="hover:bg-[var(--surface-hover)]">
                           <td className="p-2">
@@ -2125,6 +2982,23 @@ export default function App() {
                           </td>
                           <td className="p-2">
                             {brokerMap[acc.broker]?.display_name_fa ?? acc.broker}
+                          </td>
+                          <td className="p-2">
+                            <Badge
+                              variant={
+                                acc.is_logged_in
+                                  ? accSess?.is_live
+                                    ? "success"
+                                    : "warning"
+                                  : "neutral"
+                              }
+                            >
+                              {acc.is_logged_in
+                                ? accSess?.is_live
+                                  ? "متصل واقعی"
+                                  : "متصل شبیه‌ساز"
+                                : "خارج"}
+                            </Badge>
                           </td>
                           <td className="p-2 tabular-nums text-[var(--alchemy-fg)]">
                             {acc.buying_power.toLocaleString("fa-IR")}
@@ -2161,10 +3035,38 @@ export default function App() {
                                 ورود
                               </Button>
                               <Button
+                                variant="secondary"
+                                size="sm"
+                                title="ورود با مرورگر کارگزاری"
+                                onClick={() => {
+                                  setAccountsModalOpen(false);
+                                  void handleOpenBrowserLogin(acc);
+                                }}
+                              >
+                                <Globe size={12} className="text-[var(--accent-fg)]" />
+                                مرورگر
+                              </Button>
+                              {acc.is_logged_in && (
+                                <Button
+                                  variant="alchemy"
+                                  size="sm"
+                                  title="خروج از نشست"
+                                  onClick={() => void handleLogoutAccount(acc)}
+                                >
+                                  خروج
+                                </Button>
+                              )}
+                              <Button
                                 variant="danger"
                                 size="sm"
                                 onClick={async () => {
                                   await invoke("delete_account", { accountId: acc.id });
+                                  setAssignedOrders((prev) => {
+                                    if (!(acc.id in prev)) return prev;
+                                    const next = { ...prev };
+                                    delete next[acc.id];
+                                    return next;
+                                  });
                                   await loadAll();
                                 }}
                                 aria-label={`حذف ${acc.title}`}
@@ -2237,7 +3139,7 @@ export default function App() {
                               dir="ltr"
                               className="h-7 w-24 tabular-nums"
                               value={editOrderPrice}
-                              onChange={(e) => setEditOrderPrice(Number(e.target.value))}
+                              onChange={(e) => setEditOrderPrice(Math.max(0, toInt(e.target.value)))}
                             />
                           ) : (
                             ord.price.toLocaleString("fa-IR")
@@ -2250,7 +3152,7 @@ export default function App() {
                               dir="ltr"
                               className="h-7 w-24 tabular-nums"
                               value={editOrderQty}
-                              onChange={(e) => setEditOrderQty(Number(e.target.value))}
+                              onChange={(e) => setEditOrderQty(Math.max(0, toInt(e.target.value)))}
                             />
                           ) : (
                             ord.quantity.toLocaleString("fa-IR")
@@ -2417,7 +3319,7 @@ export default function App() {
       <Modal
         open={brokersModalOpen}
         title="تنظیمات ۲۲ کارگزاری و سنجش تأخیر"
-        maxWidth="max-w-5xl"
+        maxWidth="max-w-6xl"
         onClose={() => setBrokersModalOpen(false)}
       >
         <div className="space-y-3">
@@ -2447,6 +3349,7 @@ export default function App() {
                   <th className="p-2 text-right">کارگزاری</th>
                   <th className="p-2 text-right">پروتکل</th>
                   <th className="p-2 text-right">آدرس سرور (Base URL)</th>
+                  <th className="p-2 text-right">آدرس ورود مرورگر (Web Login URL)</th>
                   <th className="p-2 text-right">توکن / هدر نشست (اختیاری)</th>
                   <th className="p-2 text-center">Dry-Run</th>
                   <th className="p-2 text-right">تأخیر</th>
@@ -2457,12 +3360,25 @@ export default function App() {
                 {filteredBrokerConfigs.map((cfg) => {
                   const idx = brokerConfigs.findIndex((c) => c.broker === cfg.broker);
                   const lat = latencies[cfg.broker];
+                  const meta = brokerMap[cfg.broker];
                   return (
                     <tr key={cfg.broker}>
-                      <td className="p-2 font-medium">
-                        {brokerMap[cfg.broker]?.display_name_fa ?? cfg.broker}
+                      <td className="p-2 align-top max-w-60">
+                        <div className="flex flex-wrap items-center gap-1.5 font-medium">
+                          <span>{meta?.display_name_fa ?? cfg.broker}</span>
+                          {meta?.requires_custom_portal_url && (
+                            <Badge variant="warning" className="text-[10px]">
+                              پرتال اختصاصی
+                            </Badge>
+                          )}
+                        </div>
+                        {meta?.auth_notes_fa && (
+                          <div className="mt-1 text-[10px] leading-relaxed text-[var(--fg-muted)]">
+                            {meta.auth_notes_fa}
+                          </div>
+                        )}
                       </td>
-                      <td className="p-2">
+                      <td className="p-2 align-top">
                         <Select
                           className="h-7 w-32 text-[11px]"
                           value={cfg.protocol ?? "generic_rest"}
@@ -2482,10 +3398,10 @@ export default function App() {
                           <option value="generic_rest">REST عمومی</option>
                         </Select>
                       </td>
-                      <td className="p-2">
+                      <td className="p-2 align-top">
                         <Input
                           dir="ltr"
-                          className="h-7 font-mono"
+                          className="h-7 min-w-40 font-mono"
                           value={cfg.base_url}
                           onChange={(e) => {
                             const copy = [...brokerConfigs];
@@ -2494,10 +3410,30 @@ export default function App() {
                           }}
                         />
                       </td>
-                      <td className="p-2">
+                      <td className="p-2 align-top">
                         <Input
                           dir="ltr"
-                          className="h-7 font-mono"
+                          className="h-7 min-w-44 font-mono"
+                          placeholder={
+                            meta?.requires_custom_portal_url && !meta?.default_web_login_url
+                              ? "آدرس پرتال اختصاصی (https://...)"
+                              : meta?.default_web_login_url || "https://..."
+                          }
+                          value={cfg.web_login_url ?? ""}
+                          onChange={(e) => {
+                            const copy = [...brokerConfigs];
+                            copy[idx] = {
+                              ...cfg,
+                              web_login_url: e.target.value || null,
+                            };
+                            setBrokerConfigs(copy);
+                          }}
+                        />
+                      </td>
+                      <td className="p-2 align-top">
+                        <Input
+                          dir="ltr"
+                          className="h-7 min-w-36 font-mono"
                           placeholder="Bearer ... یا Cookie: ..."
                           value={cfg.custom_auth_header ?? ""}
                           onChange={(e) => {
@@ -2510,7 +3446,7 @@ export default function App() {
                           }}
                         />
                       </td>
-                      <td className="p-2 text-center">
+                      <td className="p-2 align-top text-center">
                         <input
                           type="checkbox"
                           className="h-4 w-4 accent-[#D97706] cursor-pointer"
@@ -2522,7 +3458,7 @@ export default function App() {
                           }}
                         />
                       </td>
-                      <td className="p-2">
+                      <td className="p-2 align-top">
                         <div className="inline-flex items-center gap-1.5">
                           <Button
                             variant="secondary"
@@ -2548,14 +3484,28 @@ export default function App() {
                           )}
                         </div>
                       </td>
-                      <td className="p-2 text-left">
+                      <td className="p-2 align-top text-left">
                         <Button
                           variant="primary"
                           size="sm"
                           className="h-7"
                           onClick={async () => {
-                            await invoke("save_broker_config", { config: cfg });
-                            notify("ذخیره شد");
+                            const normalized: BrokerEndpointConfig = {
+                              ...cfg,
+                              base_url: cfg.base_url.trim(),
+                              web_login_url: cfg.web_login_url?.trim() || null,
+                            };
+                            try {
+                              await invoke("save_broker_config", { config: normalized });
+                              if (idx >= 0) {
+                                const copy = [...brokerConfigs];
+                                copy[idx] = normalized;
+                                setBrokerConfigs(copy);
+                              }
+                              notify("ذخیره شد");
+                            } catch (e) {
+                              notify(`خطا در ذخیره تنظیمات کارگزاری: ${String(e)}`);
+                            }
                           }}
                         >
                           ذخیره
@@ -2582,30 +3532,137 @@ export default function App() {
               حساب: <strong className="text-[var(--fg)]">{captchaModal.accountTitle}</strong> —{" "}
               {captchaModal.detail}
             </p>
-            {captchaModal.imageBase64 && (
-              <img
-                src={`data:image/png;base64,${captchaModal.imageBase64}`}
-                alt="کد امنیتی"
-                className="max-w-full rounded border border-[var(--border)]"
-              />
-            )}
+            {(() => {
+              const src = normalizeCaptchaSrc(captchaModal.imageBase64);
+              return (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-soft)] bg-[var(--surface-alt)] p-2">
+                  {src ? (
+                    <img
+                      src={src}
+                      alt="کد امنیتی"
+                      className="max-h-24 max-w-full rounded border border-[var(--border)] bg-white"
+                    />
+                  ) : (
+                    <span className="text-[11px] text-[var(--fg-subtle)]">
+                      تصویر کپچا در دسترس نیست
+                    </span>
+                  )}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={refreshingCaptcha}
+                    onClick={handleRefreshCaptcha}
+                    title="دریافت تصویر جدید از کارگزاری"
+                  >
+                    <RefreshCw size={13} className={refreshingCaptcha ? "animate-spin" : ""} />
+                    تازه‌سازی تصویر
+                  </Button>
+                </div>
+              );
+            })()}
             <Input
+              dir="ltr"
+              className="font-mono text-center"
               value={captchaInput}
               onChange={(e) => setCaptchaInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && captchaInput.trim()) {
+                  const id = captchaModal.accountId;
+                  const code = captchaInput.trim();
+                  setCaptchaModal(null);
+                  void handleLoginAccounts([id], { [id]: code });
+                }
+              }}
               placeholder="کد تصویر را دستی وارد کنید"
+              autoFocus
             />
             <div className="flex gap-2">
               <Button
                 variant="primary"
+                disabled={!captchaInput.trim()}
                 onClick={() => {
                   const id = captchaModal.accountId;
+                  const code = captchaInput.trim();
                   setCaptchaModal(null);
-                  handleLoginAccounts([id], { [id]: captchaInput });
+                  void handleLoginAccounts([id], { [id]: code });
                 }}
               >
                 ارسال
               </Button>
               <Button variant="secondary" onClick={() => setCaptchaModal(null)}>
+                انصراف
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* MODAL: کد تایید دوعاملی (OTP / پیامک) */}
+      <Modal
+        open={Boolean(otpModal)}
+        title="تایید هویت دو مرحله‌ای (OTP)"
+        onClose={() => {
+          setOtpModal(null);
+          setOtpError(null);
+        }}
+      >
+        {otpModal && (
+          <div className="space-y-3">
+            <div className="space-y-1 text-xs text-[var(--fg-muted)]">
+              <p>
+                حساب: <strong className="text-[var(--fg)]">{otpModal.accountTitle}</strong> (
+                {brokerMap[otpModal.broker]?.display_name_fa ?? otpModal.broker})
+              </p>
+              <p>
+                روش ارسال:{" "}
+                <strong className="text-[var(--alchemy-fg)]">
+                  {otpContactLabel(otpModal.contactPoint)}
+                </strong>
+                {otpModal.destination ? (
+                  <span dir="ltr" className="mr-1.5 font-mono text-[var(--fg)]">
+                    ({otpModal.destination})
+                  </span>
+                ) : null}
+              </p>
+              <p className="text-[var(--fg)]">{otpModal.detail}</p>
+            </div>
+            {otpError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] px-2.5 py-1.5 text-xs text-[var(--danger-fg)]"
+              >
+                {otpError}
+              </div>
+            )}
+            <Input
+              dir="ltr"
+              className="font-mono text-center"
+              value={otpInput}
+              onChange={(e) => setOtpInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && otpInput.trim() && !submittingOtp) {
+                  void handleSubmitOtp();
+                }
+              }}
+              placeholder="کد تایید پیامکی / OTP را وارد کنید"
+              autoFocus
+            />
+            <div className="flex gap-2">
+              <Button
+                variant="primary"
+                disabled={!otpInput.trim() || submittingOtp}
+                onClick={() => void handleSubmitOtp()}
+              >
+                <KeyRound size={13} />
+                {submittingOtp ? "در حال بررسی..." : "تایید کد"}
+              </Button>
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setOtpModal(null);
+                  setOtpError(null);
+                }}
+              >
                 انصراف
               </Button>
             </div>

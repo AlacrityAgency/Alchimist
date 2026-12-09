@@ -8,7 +8,6 @@ license.workspace = true
 cheetah-core = { path = "../cheetah-core" }
 tokio.workspace = true
 reqwest.workspace = true
-tokio-tungstenite = "0.24"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

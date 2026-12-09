@@ -249,8 +249,8 @@ impl SchedulerEngine {
             let until_warmup = wait_ms - config.warmup_before_ms;
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(until_warmup)) => {}
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
+                res = cancel_rx.changed() => {
+                    if res.is_err() || *cancel_rx.borrow() {
                         let _ = events_tx.send(ScheduleEvent::Finished { total_sent: 0, cancelled: true });
                         return;
                     }
@@ -282,8 +282,8 @@ impl SchedulerEngine {
         if remaining_wait_ms > 2 {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(remaining_wait_ms - 2)) => {}
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
+                res = cancel_rx.changed() => {
+                    if res.is_err() || *cancel_rx.borrow() {
                         let _ = events_tx.send(ScheduleEvent::Finished { total_sent: 0, cancelled: true });
                         return;
                     }
@@ -291,7 +291,7 @@ impl SchedulerEngine {
             }
             let target_instant = tokio::time::Instant::now() + Duration::from_millis(2);
             while tokio::time::Instant::now() < target_instant {
-                if *cancel_rx.borrow() {
+                if cancel_rx.has_changed().is_err() || *cancel_rx.borrow() {
                     let _ = events_tx.send(ScheduleEvent::Finished {
                         total_sent: 0,
                         cancelled: true,
@@ -307,8 +307,10 @@ impl SchedulerEngine {
             1u32
         } else if config.stop_after_unit == StopAfterUnit::Orders {
             config.stop_after_count.max(1)
+        } else if config.burst_count > 1 {
+            config.burst_count
         } else {
-            config.burst_count.max(1)
+            u32::MAX
         };
         let max_duration_secs = if config.stop_after_unit == StopAfterUnit::Seconds {
             Some(config.stop_after_count.max(1) as u64)
@@ -321,7 +323,7 @@ impl SchedulerEngine {
         let mut accepted_accounts: HashSet<String> = HashSet::new();
 
         for wave_idx in 0..max_waves {
-            if *cancel_rx.borrow() {
+            if cancel_rx.has_changed().is_err() || *cancel_rx.borrow() {
                 cancelled = true;
                 break;
             }
@@ -380,10 +382,21 @@ impl SchedulerEngine {
             }
 
             if wave_idx + 1 < max_waves && config.interval_ms > 0 {
+                let sleep_dur = match max_duration_secs {
+                    Some(secs) => {
+                        let limit = Duration::from_secs(secs);
+                        let elapsed = started_at.elapsed();
+                        if elapsed >= limit {
+                            break;
+                        }
+                        Duration::from_millis(config.interval_ms).min(limit - elapsed)
+                    }
+                    None => Duration::from_millis(config.interval_ms),
+                };
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(config.interval_ms)) => {}
-                    _ = cancel_rx.changed() => {
-                        if *cancel_rx.borrow() {
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                    res = cancel_rx.changed() => {
+                        if res.is_err() || *cancel_rx.borrow() {
                             cancelled = true;
                             break;
                         }
@@ -497,5 +510,156 @@ mod tests {
             )
             .await;
         assert_eq!(once.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_watch_drop_during_pre_start_wait_cancels_cleanly() {
+        let reg = BrokerRegistry::with_defaults();
+        let engine = SchedulerEngine::new(reg, CommissionEngine::default_iranian_market());
+        let accounts = vec![Account::new(
+            "حساب".into(),
+            "عادی".into(),
+            BrokerKind::MofidEasyTrader,
+            "u1".into(),
+            "p1".into(),
+        )];
+        let order = OrderRequest {
+            symbol_isin: "IRO1FOLD0001".into(),
+            symbol_name: "فولاد".into(),
+            side: OrderSide::Buy,
+            price: 4410,
+            quantity: 1000,
+            validity: OrderValidity::Day,
+            use_buying_power: false,
+        };
+        let target = (Local::now() + chrono::Duration::seconds(60))
+            .format("%H:%M:%S%.3f")
+            .to_string();
+        let cfg = ScheduleConfig {
+            start_time: target,
+            interval_ms: 5000,
+            stop_after_count: 5,
+            stop_after_unit: StopAfterUnit::Orders,
+            dry_run: true,
+            ..Default::default()
+        };
+
+        let (tx_cancel, rx_cancel) = watch::channel(false);
+        let (tx_ev, mut rx_ev) = mpsc::unbounded_channel();
+
+        let started = Instant::now();
+        let handle = tokio::spawn(async move {
+            engine
+                .run_schedule(
+                    accounts,
+                    HashMap::new(),
+                    order,
+                    HashMap::new(),
+                    cfg,
+                    0,
+                    rx_cancel,
+                    tx_ev,
+                )
+                .await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drop(tx_cancel);
+        handle.await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "watch-drop cancellation took too long: {:?}",
+            started.elapsed()
+        );
+
+        let mut got_finished = false;
+        while let Some(ev) = rx_ev.recv().await {
+            match ev {
+                ScheduleEvent::OrderCompleted { .. } => {
+                    panic!("no orders should fire after watch drop during pre-start wait");
+                }
+                ScheduleEvent::Finished {
+                    total_sent,
+                    cancelled,
+                } => {
+                    assert_eq!(total_sent, 0);
+                    assert!(cancelled);
+                    got_finished = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(got_finished);
+    }
+
+    #[tokio::test]
+    async fn test_stop_after_seconds_burst_fires_multiple_waves_with_default_burst_count() {
+        let reg = BrokerRegistry::with_defaults();
+        let engine = SchedulerEngine::new(reg, CommissionEngine::default_iranian_market());
+        let accounts = vec![Account::new(
+            "حساب".into(),
+            "عادی".into(),
+            BrokerKind::MofidEasyTrader,
+            "u1".into(),
+            "p1".into(),
+        )];
+        let order = OrderRequest {
+            symbol_isin: "IRO1FOLD0001".into(),
+            symbol_name: "فولاد".into(),
+            side: OrderSide::Buy,
+            price: 4410,
+            quantity: 1000,
+            validity: OrderValidity::Day,
+            use_buying_power: false,
+        };
+        let mut cfg = ScheduleConfig::default();
+        assert_eq!(cfg.burst_count, 1);
+        cfg.start_time = "00:00:00.000".into();
+        cfg.burst_enabled = true;
+        cfg.interval_ms = 20;
+        cfg.stop_after_unit = StopAfterUnit::Seconds;
+        cfg.stop_after_count = 1;
+        cfg.dry_run = true;
+
+        let (_tx_cancel, rx_cancel) = watch::channel(false);
+        let (tx_ev, mut rx_ev) = mpsc::unbounded_channel();
+
+        engine
+            .run_schedule(
+                accounts,
+                HashMap::new(),
+                order,
+                HashMap::new(),
+                cfg,
+                0,
+                rx_cancel,
+                tx_ev,
+            )
+            .await;
+
+        let mut total_orders = 0usize;
+        let mut finished_total = None;
+        let mut finished_cancelled = None;
+        while let Some(ev) = rx_ev.recv().await {
+            match ev {
+                ScheduleEvent::OrderCompleted { .. } => total_orders += 1,
+                ScheduleEvent::Finished {
+                    total_sent,
+                    cancelled,
+                } => {
+                    finished_total = Some(total_sent);
+                    finished_cancelled = Some(cancelled);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            total_orders >= 5,
+            "expected multiple waves within 1s burst, got {total_orders}"
+        );
+        assert_eq!(finished_total, Some(total_orders));
+        assert_eq!(finished_cancelled, Some(false));
     }
 }

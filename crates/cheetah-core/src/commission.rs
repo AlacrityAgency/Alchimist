@@ -122,11 +122,20 @@ impl CommissionEngine {
     }
 
     pub fn calculate(&self, isin: &str, side: OrderSide, price: i64, quantity: i64) -> CommissionBreakdown {
+        if price <= 0 || quantity <= 0 {
+            return CommissionBreakdown {
+                gross_value: 0,
+                total_commission: 0,
+                total_tax: 0,
+                net_value: 0,
+                effective_rate: 0.0,
+            };
+        }
         let side_code = match side {
             OrderSide::Buy => 65u8,
             OrderSide::Sell => 66u8,
         };
-        let gross = price.saturating_mul(quantity).max(0);
+        let gross = price.saturating_mul(quantity);
         let gross_f = gross as f64;
 
         let mut total_comm = 0.0f64;
@@ -171,8 +180,9 @@ impl CommissionEngine {
             OrderSide::Buy => gross.saturating_add(comm_i).saturating_add(tax_i),
             OrderSide::Sell => gross.saturating_sub(comm_i).saturating_sub(tax_i).max(0),
         };
+        let total_comm_and_tax = (comm_i as i128).saturating_add(tax_i as i128);
         let effective_rate = if gross > 0 {
-            (comm_i + tax_i) as f64 / gross_f
+            total_comm_and_tax as f64 / gross_f
         } else {
             0.0
         };
@@ -191,13 +201,24 @@ impl CommissionEngine {
         if buying_power <= 0 || price <= 0 {
             return 0;
         }
-        let sample = self.calculate(isin, OrderSide::Buy, price, 1000);
-        let unit_cost_with_fee = (price as f64) * (1.0 + sample.effective_rate);
-        let mut qty = ((buying_power as f64) / unit_cost_with_fee).floor() as i64;
-        while qty > 0 && self.calculate(isin, OrderSide::Buy, price, qty).net_value > buying_power {
-            qty -= 1;
+        let mut low: i64 = 1;
+        let mut high: i64 = buying_power / price;
+        let mut best: i64 = 0;
+        while low <= high {
+            let mid = low + (high - low) / 2;
+            let bd = self.calculate(isin, OrderSide::Buy, price, mid);
+            let net_i128 = (bd.gross_value as i128) + (bd.total_commission as i128) + (bd.total_tax as i128);
+            if net_i128 <= buying_power as i128 {
+                best = mid;
+                low = match mid.checked_add(1) {
+                    Some(n) => n,
+                    None => break,
+                };
+            } else {
+                high = mid - 1;
+            }
         }
-        qty.max(0)
+        best
     }
 }
 
@@ -226,5 +247,111 @@ mod tests {
         let bp = 10_037_120;
         let qty = engine.max_affordable_quantity("IRO1FOLD0001", bp, 10_000);
         assert_eq!(qty, 1_000);
+    }
+
+    #[test]
+    fn test_negative_inputs_zeroed_and_binary_search_performance() {
+        let engine = CommissionEngine::default_iranian_market();
+        for (p, q) in [(-100, -10), (-100, 10), (100, -10), (0, 10), (100, 0)] {
+            let res = engine.calculate("IRO1FOLD0001", OrderSide::Buy, p, q);
+            assert_eq!(res.gross_value, 0, "expected 0 gross for ({p}, {q})");
+            assert_eq!(res.net_value, 0, "expected 0 net for ({p}, {q})");
+            assert_eq!(res.total_commission, 0);
+            assert_eq!(res.total_tax, 0);
+        }
+        assert_eq!(engine.max_affordable_quantity("IRO1FOLD0001", 1_000_000, 0), 0);
+        assert_eq!(engine.max_affordable_quantity("IRO1FOLD0001", 1_000_000, -5), 0);
+        assert_eq!(engine.max_affordable_quantity("IRO1FOLD0001", -100, 1000), 0);
+
+        // Adversarial minimum_order_value_for_min_commission rule that used to trigger O(qty) scan
+        let custom = CommissionEngine::from_rules(vec![CommissionRule {
+            market_unit_section: "Equity".into(),
+            market_unit_expression: r"^IRO\w+".into(),
+            order_side: 65,
+            commission_value: 0.003712,
+            commission_max_value: 99_999_999_999.0,
+            commission_min_value: 5_000_000.0,
+            minimum_order_value_for_min_commission: 2_000.0,
+            commission_name: "MinFee".into(),
+        }])
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let bp = 10_000_000;
+        let qty = custom.max_affordable_quantity("IRO1FOLD0001", bp, 1);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(20),
+            "binary search took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(qty, 5_000_000);
+        assert!(custom.calculate("IRO1FOLD0001", OrderSide::Buy, 1, qty).net_value <= bp);
+        assert!(custom.calculate("IRO1FOLD0001", OrderSide::Buy, 1, qty + 1).net_value > bp);
+    }
+
+    #[test]
+    fn test_max_affordable_quantity_at_i64_max_does_not_panic_or_overflow() {
+        let engine = CommissionEngine::default_iranian_market();
+        let qty = engine.max_affordable_quantity("IRO1FOLD0001", i64::MAX, 1);
+        assert!(qty > 0);
+        let bd = engine.calculate("IRO1FOLD0001", OrderSide::Buy, 1, qty);
+        let net_i128 =
+            (bd.gross_value as i128) + (bd.total_commission as i128) + (bd.total_tax as i128);
+        assert!(
+            net_i128 <= i64::MAX as i128,
+            "exact net {net_i128} exceeded i64::MAX"
+        );
+        if let Some(next_qty) = qty.checked_add(1) {
+            let bd_next = engine.calculate("IRO1FOLD0001", OrderSide::Buy, 1, next_qty);
+            let next_net_i128 = (bd_next.gross_value as i128)
+                + (bd_next.total_commission as i128)
+                + (bd_next.total_tax as i128);
+            assert!(
+                next_net_i128 > i64::MAX as i128,
+                "qty + 1 should exceed i64::MAX, got {next_net_i128}"
+            );
+        }
+
+        // Zero-commission engine at i64::MAX hits mid == i64::MAX and must break via checked_add(1)
+        let zero_comm = CommissionEngine::from_rules(vec![CommissionRule {
+            market_unit_section: "Equity".into(),
+            market_unit_expression: r"^IRO\w+".into(),
+            order_side: 65,
+            commission_value: 0.0,
+            commission_max_value: 0.0,
+            commission_min_value: 0.0,
+            minimum_order_value_for_min_commission: 0.0,
+            commission_name: "ZeroFee".into(),
+        }])
+        .unwrap();
+        assert_eq!(zero_comm.max_affordable_quantity("IRO1FOLD0001", i64::MAX, 1), i64::MAX);
+
+        // Extreme rules where comm_i + tax_i would overflow i64 in effective_rate
+        let extreme = CommissionEngine::from_rules(vec![
+            CommissionRule {
+                market_unit_section: "Equity".into(),
+                market_unit_expression: r"^IRO\w+".into(),
+                order_side: 65,
+                commission_value: 1.0,
+                commission_max_value: i64::MAX as f64,
+                commission_min_value: i64::MAX as f64,
+                minimum_order_value_for_min_commission: 0.0,
+                commission_name: "ExtremeFee".into(),
+            },
+            CommissionRule {
+                market_unit_section: "Equity".into(),
+                market_unit_expression: r"^IRO\w+".into(),
+                order_side: 65,
+                commission_value: 1.0,
+                commission_max_value: i64::MAX as f64,
+                commission_min_value: i64::MAX as f64,
+                minimum_order_value_for_min_commission: 0.0,
+                commission_name: "ExtremeTAX".into(),
+            },
+        ])
+        .unwrap();
+        let extreme_bd = extreme.calculate("IRO1FOLD0001", OrderSide::Buy, 1_000_000, 1);
+        assert!(extreme_bd.effective_rate.is_finite());
+        assert_eq!(extreme.max_affordable_quantity("IRO1FOLD0001", i64::MAX, 1), 0);
     }
 }
