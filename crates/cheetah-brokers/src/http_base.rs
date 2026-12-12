@@ -360,6 +360,158 @@ fn detect_otp_input_name(html: &str) -> Option<String> {
     })
 }
 
+const OTP_FULL_SLOT: &str = "\u{0}OTP";
+const OTP_DIGIT_SLOT_PREFIX: &str = "\u{0}OTPD";
+
+fn html_attr(tag: &str, attr: &str) -> Option<String> {
+    let re = Regex::new(&format!(r#"(?is)[\s<]{attr}\s*=\s*(?:"([^"]*)"|'([^']*)')"#)).ok()?;
+    let caps = re.captures(tag)?;
+    caps.get(1)
+        .or_else(|| caps.get(2))
+        .map(|m| html_unescape(m.as_str()))
+}
+
+/// True for SMS/OTP verification pages (ASP.NET Identity 2FA, Agah `otp.js` pin pages, WebOTP inputs).
+fn is_otp_page(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    if lower.contains("type=\"password\"") {
+        return false;
+    }
+    lower.contains("otp-input")
+        || lower.contains("id=\"otpvalue\"")
+        || lower.contains("one-time-code")
+        || lower.contains("verify-otp-btn")
+        || detect_otp_input_name(html).is_some()
+}
+
+/// Returns the `<form>` block that contains the OTP inputs (falls back to the first form).
+fn extract_otp_form_block(html: &str) -> Option<&str> {
+    static FORM_BLOCK_RE: OnceLock<Regex> = OnceLock::new();
+    let re = FORM_BLOCK_RE.get_or_init(|| Regex::new(r"(?is)<form\b.*?</form>").unwrap());
+    let blocks: Vec<&str> = re.find_iter(html).map(|m| m.as_str()).collect();
+    blocks
+        .iter()
+        .find(|b| {
+            let l = b.to_ascii_lowercase();
+            l.contains("otp") || l.contains("one-time-code") || l.contains("twofactor") || l.contains("verif")
+        })
+        .or_else(|| blocks.first())
+        .copied()
+}
+
+/// Builds a replayable template of every field the browser would submit for the OTP form.
+/// Full-code fields hold `OTP_FULL_SLOT`; single-digit pin boxes hold `OTP_DIGIT_SLOT_PREFIX{i}`.
+/// Hidden context fields (anti-forgery token, `OtpLogin`, `ReturnUrl`, ...) keep their server values.
+fn build_otp_form_template(html: &str) -> Vec<(String, String)> {
+    static INPUT_RE: OnceLock<Regex> = OnceLock::new();
+    let input_re = INPUT_RE.get_or_init(|| Regex::new(r"(?is)<input\b[^>]*>").unwrap());
+    let Some(block) = extract_otp_form_block(html) else {
+        return Vec::new();
+    };
+
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let mut digit_idx = 0usize;
+    let mut has_full_slot = false;
+    for m in input_re.find_iter(block) {
+        let tag = m.as_str();
+        let ty = html_attr(tag, "type").unwrap_or_else(|| "text".into()).to_ascii_lowercase();
+        if matches!(ty.as_str(), "submit" | "button" | "image" | "reset" | "file") {
+            continue;
+        }
+        if matches!(ty.as_str(), "checkbox" | "radio") && !tag.to_ascii_lowercase().contains("checked") {
+            continue;
+        }
+        let Some(name) = html_attr(tag, "name").filter(|n| !n.trim().is_empty()) else {
+            continue; // nameless pin boxes are not submitted by the browser
+        };
+        let id_l = html_attr(tag, "id").unwrap_or_default().to_ascii_lowercase();
+        let class_l = html_attr(tag, "class").unwrap_or_default().to_ascii_lowercase();
+        let name_l = name.to_ascii_lowercase();
+        let value = html_attr(tag, "value").unwrap_or_default();
+        let is_hidden = ty == "hidden";
+        let is_digit_box = class_l.contains("otp-input")
+            || (!is_hidden && html_attr(tag, "maxlength").as_deref() == Some("1"));
+        let looks_like_code = name_l.contains("otp")
+            || name_l.contains("code")
+            || name_l.contains("pin")
+            || name_l.contains("twofactor")
+            || name_l.contains("verification");
+        let is_context_token = name_l.starts_with("__") || name_l == "otplogin" || id_l == "otplogin";
+        let is_full_slot = id_l == "otpvalue"
+            || html_attr(tag, "autocomplete").is_some_and(|a| a.eq_ignore_ascii_case("one-time-code"))
+            || (!is_hidden && !is_digit_box && looks_like_code)
+            || (is_hidden
+                && !is_context_token
+                && value.trim().is_empty()
+                && matches!(
+                    name_l.as_str(),
+                    "otp" | "otpvalue" | "otpcode" | "code" | "twofactorcode" | "verificationcode" | "pin"
+                ));
+
+        if is_digit_box {
+            fields.push((name, format!("{OTP_DIGIT_SLOT_PREFIX}{digit_idx}")));
+            digit_idx += 1;
+        } else if is_full_slot {
+            has_full_slot = true;
+            fields.push((name, OTP_FULL_SLOT.to_string()));
+        } else {
+            fields.push((name, value));
+        }
+    }
+    if !has_full_slot && digit_idx == 0 {
+        if let Some(name) = detect_otp_input_name(block) {
+            fields.retain(|(n, _)| n != &name);
+            fields.push((name, OTP_FULL_SLOT.to_string()));
+        } else {
+            return Vec::new();
+        }
+    }
+    fields
+}
+
+fn fill_otp_form_template(template: &[(String, String)], otp: &str) -> Vec<(String, String)> {
+    let digits: Vec<char> = otp.chars().collect();
+    template
+        .iter()
+        .map(|(name, value)| {
+            if value == OTP_FULL_SLOT {
+                (name.clone(), otp.to_string())
+            } else if let Some(idx) = value.strip_prefix(OTP_DIGIT_SLOT_PREFIX) {
+                let ch = idx
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| digits.get(i))
+                    .map(|c| c.to_string())
+                    .unwrap_or_default();
+                (name.clone(), ch)
+            } else {
+                (name.clone(), value.clone())
+            }
+        })
+        .collect()
+}
+
+/// Finds an OIDC continuation URL embedded in an HTML page (meta refresh, JS redirect or link)
+/// — used when the identity server answers with a 200 "redirecting..." page instead of a 302.
+fn extract_oidc_continuation_url(html: &str) -> Option<String> {
+    static META_RE: OnceLock<Regex> = OnceLock::new();
+    static CB_RE: OnceLock<Regex> = OnceLock::new();
+    let meta_re = META_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["'][^"']*url\s*=\s*([^"'>]+)["']"#)
+            .unwrap()
+    });
+    if let Some(u) = meta_re.captures(html).and_then(|c| c.get(1)) {
+        return Some(html_unescape(u.as_str().trim()));
+    }
+    let cb_re = CB_RE.get_or_init(|| {
+        Regex::new(r#"(?is)["'](\S*?(?:/connect/authorize/callback|[?&]code=)[^"'\s<>]*)["']"#).unwrap()
+    });
+    cb_re
+        .captures(html)
+        .and_then(|c| c.get(1))
+        .map(|m| html_unescape(m.as_str()).replace("\\u0026", "&").replace("\\/", "/"))
+}
+
 fn extract_html_error_fa(html: &str) -> Option<String> {
     if html.contains("<title>WAF</title>") || html.contains("<title>waf</title>") {
         static WAF_TITLE_RE: OnceLock<Regex> = OnceLock::new();
@@ -888,6 +1040,8 @@ pub struct HttpBrokerAdapter {
     client: Client,
     no_redirect_client: Client,
     pending_challenges: RwLock<HashMap<String, PendingLoginChallenge>>,
+    /// Replayable OTP form templates (per account) captured from SMS-verification pages.
+    otp_forms: RwLock<HashMap<String, Vec<(String, String)>>>,
     agah_auth_meta: RwLock<HashMap<String, (String, Option<String>)>>,
 }
 
@@ -916,6 +1070,7 @@ impl HttpBrokerAdapter {
             client,
             no_redirect_client,
             pending_challenges: RwLock::new(HashMap::new()),
+            otp_forms: RwLock::new(HashMap::new()),
             agah_auth_meta: RwLock::new(HashMap::new()),
         }
     }
@@ -1433,6 +1588,30 @@ impl HttpBrokerAdapter {
         if let Ok(mut guard) = self.pending_challenges.write() {
             guard.remove(account_id);
         }
+        if let Ok(mut guard) = self.otp_forms.write() {
+            guard.remove(account_id);
+        }
+    }
+
+    /// Captures the OTP page's full form (for faithful replay) and saves a redacted copy for diagnostics.
+    fn remember_otp_form(&self, account_id: &str, page_url: &str, html: &str) {
+        let template = build_otp_form_template(html);
+        if let Ok(mut guard) = self.otp_forms.write() {
+            if template.is_empty() {
+                guard.remove(account_id);
+            } else {
+                guard.insert(account_id.to_string(), template);
+            }
+        }
+        let _ = save_login_debug_html(self.kind, "otp_page", page_url, 200, html);
+    }
+
+    fn otp_form_template(&self, account_id: &str) -> Option<Vec<(String, String)>> {
+        self.otp_forms
+            .read()
+            .ok()
+            .and_then(|g| g.get(account_id).cloned())
+            .filter(|t| !t.is_empty())
     }
 
     async fn fetch_tadbir_captcha_internal(
@@ -2655,7 +2834,9 @@ impl HttpBrokerAdapter {
 
             let html = html_opt.unwrap_or_default();
             let lower_landed = landed_url.to_ascii_lowercase();
-            if let Some(otp_field) = detect_otp_input_name(&html).or_else(|| {
+            if let Some(otp_field) = detect_otp_input_name(&html)
+                .or_else(|| is_otp_page(&html).then(|| "Code".to_string()))
+                .or_else(|| {
                 (lower_landed.contains("otp")
                     || lower_landed.contains("twofactor")
                     || lower_landed.contains("verify")
@@ -2663,6 +2844,7 @@ impl HttpBrokerAdapter {
                     || lower_landed.contains("confirm"))
                 .then(|| "Code".to_string())
             }) {
+                self.remember_otp_form(&account.id, &landed_url, &html);
                 let otp_action = extract_html_form_action(&html)
                     .map(|a| resolve_relative_url(&landed_url, &a))
                     .unwrap_or_else(|| landed_url.clone());
@@ -2764,7 +2946,10 @@ impl HttpBrokerAdapter {
             )));
         }
 
-        if let Some(otp_field) = detect_otp_input_name(&body) {
+        if let Some(otp_field) = detect_otp_input_name(&body)
+            .or_else(|| is_otp_page(&body).then(|| "Code".to_string()))
+        {
+            self.remember_otp_form(&account.id, &form_action, &body);
             let otp_action = extract_html_form_action(&body)
                 .map(|a| resolve_relative_url(&form_action, &a))
                 .unwrap_or(form_action.clone());
@@ -3109,13 +3294,16 @@ impl HttpBrokerAdapter {
 
             let html = html_opt.unwrap_or_default();
             let lower_landed = landed_url.to_ascii_lowercase();
-            if let Some(otp_field) = detect_otp_input_name(&html).or_else(|| {
+            if let Some(otp_field) = detect_otp_input_name(&html)
+                .or_else(|| is_otp_page(&html).then(|| "Code".to_string()))
+                .or_else(|| {
                 (lower_landed.contains("otp")
                     || lower_landed.contains("twofactor")
                     || lower_landed.contains("verify")
                     || lower_landed.contains("sms"))
                 .then(|| "Code".to_string())
             }) {
+                self.remember_otp_form(&account.id, &landed_url, &html);
                 let otp_action = extract_html_form_action(&html)
                     .map(|a| resolve_relative_url(&landed_url, &a))
                     .unwrap_or_else(|| landed_url.clone());
@@ -3190,7 +3378,10 @@ impl HttpBrokerAdapter {
             )));
         }
 
-        if let Some(otp_field) = detect_otp_input_name(&body) {
+        if let Some(otp_field) = detect_otp_input_name(&body)
+            .or_else(|| is_otp_page(&body).then(|| "Code".to_string()))
+        {
+            self.remember_otp_form(&account.id, &form_action, &body);
             let otp_action = extract_html_form_action(&body)
                 .map(|a| resolve_relative_url(&form_action, &a))
                 .unwrap_or_else(|| form_action.clone());
@@ -3720,16 +3911,35 @@ impl HttpBrokerAdapter {
         otp_trimmed: &str,
         mut cookies: Vec<(String, String)>,
     ) -> Result<SessionState, BrokerError> {
-        let mut form: Vec<(String, String)> = vec![
-            (field, otp_trimmed.to_string()),
-            ("__RequestVerificationToken".into(), verification_token),
-        ];
-        if !return_url.is_empty() {
-            form.push(("ReturnUrl".into(), return_url));
-        }
+        let form: Vec<(String, String)> = match self.otp_form_template(&account.id) {
+            Some(template) => {
+                let mut filled = fill_otp_form_template(&template, otp_trimmed);
+                if !verification_token.is_empty()
+                    && !filled.iter().any(|(n, _)| n == "__RequestVerificationToken")
+                {
+                    filled.push(("__RequestVerificationToken".into(), verification_token.clone()));
+                }
+                filled
+            }
+            None => {
+                let mut legacy: Vec<(String, String)> = vec![
+                    (field, otp_trimmed.to_string()),
+                    ("__RequestVerificationToken".into(), verification_token.clone()),
+                ];
+                if !return_url.is_empty() {
+                    legacy.push(("ReturnUrl".into(), return_url.clone()));
+                }
+                legacy
+            }
+        };
         let mut req = self
             .no_redirect_client
             .post(&action)
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header("Accept-Language", "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7")
             .header("Origin", &authority)
             .header("Referer", &action)
             .form(&form);
@@ -3748,50 +3958,109 @@ impl HttpBrokerAdapter {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         Self::collect_set_cookies(resp.headers(), &mut cookies);
-        if status.is_redirection() {
-            if let Some(loc_raw) = loc {
-                let next = resolve_relative_url(&action, &loc_raw);
-                let code = if let Some(c) = extract_query_param(&next, "code") {
-                    c
+
+        // Resolve the authorization code: direct 302, redirect chain, or an HTML "redirecting" page.
+        let (mut landed_url, mut landed_html, mut code) = if status.is_redirection() {
+            match loc {
+                Some(loc_raw) => {
+                    let next = resolve_relative_url(&action, &loc_raw);
+                    if let Some(c) = extract_query_param(&next, "code") {
+                        (next, None, Some(c))
+                    } else {
+                        self.follow_redirects_for_html_or_code(&next, &authority, &mut cookies)
+                            .await?
+                    }
+                }
+                None => (action.clone(), None, None),
+            }
+        } else {
+            (action.clone(), Some(resp.text().await.unwrap_or_default()), None)
+        };
+        if code.is_none() {
+            if let Some(next) = landed_html
+                .as_deref()
+                .filter(|h| !is_otp_page(h))
+                .and_then(extract_oidc_continuation_url)
+            {
+                let next = resolve_relative_url(&landed_url, &next);
+                if let Some(c) = extract_query_param(&next, "code") {
+                    code = Some(c);
                 } else {
-                    let (_, _, code_opt) = self
+                    let (u, h, c) = self
                         .follow_redirects_for_html_or_code(&next, &authority, &mut cookies)
                         .await?;
-                    code_opt.ok_or_else(|| {
-                        BrokerError::AuthFailed(format!(
-                            "کد مجوز OIDC پس از تایید OTP {broker_label_fa} دریافت نشد"
-                        ))
-                    })?
-                };
-                let token = self
-                    .exchange_oidc_code(
-                        &authority,
-                        client_id,
-                        &code,
-                        &redirect_uri,
-                        &code_verifier,
-                        &cookies,
-                    )
-                    .await?;
-                self.clear_pending_challenge(&account.id);
-                return Ok(SessionState {
-                    account_id: account.id.clone(),
-                    broker: self.kind,
-                    token,
-                    cookie_header: Self::format_cookie_header(&cookies),
-                    buying_power: account.buying_power,
-                    bourse_code: account.bourse_code.clone(),
-                    logged_in_at: Utc::now(),
-                    dry_run: false,
-                });
+                    landed_url = u;
+                    landed_html = h;
+                    code = c;
+                }
             }
         }
-        let body = resp.text().await.unwrap_or_default();
-        Err(BrokerError::AuthFailed(
-            extract_html_error_fa(&body).unwrap_or_else(|| {
-                format!("کد تایید دو مرحله‌ای {broker_label_fa} پذیرفته نشد ({action})")
+
+        if let Some(code) = code {
+            let token = self
+                .exchange_oidc_code(
+                    &authority,
+                    client_id,
+                    &code,
+                    &redirect_uri,
+                    &code_verifier,
+                    &cookies,
+                )
+                .await?;
+            self.clear_pending_challenge(&account.id);
+            return Ok(SessionState {
+                account_id: account.id.clone(),
+                broker: self.kind,
+                token,
+                cookie_header: Self::format_cookie_header(&cookies),
+                buying_power: account.buying_power,
+                bourse_code: account.bourse_code.clone(),
+                logged_in_at: Utc::now(),
+                dry_run: false,
+            });
+        }
+
+        let html = landed_html.unwrap_or_default();
+        let page_msg = extract_html_error_fa(&html);
+        if is_otp_page(&html) {
+            // Wrong/expired code: the server re-rendered the SMS page. Refresh the replay template
+            // (new anti-forgery / OtpLogin tokens) so the user can simply retry with the right code.
+            self.remember_otp_form(&account.id, &landed_url, &html);
+            if let Ok(mut guard) = self.pending_challenges.write() {
+                if let Some(
+                    PendingLoginChallenge::MofidOidc {
+                        otp_action, verification_token: vt, cookies: ck, created_at, ..
+                    }
+                    | PendingLoginChallenge::AgahOidc {
+                        otp_action, verification_token: vt, cookies: ck, created_at, ..
+                    },
+                ) = guard.get_mut(&account.id)
+                {
+                    if let Some(a) = extract_html_form_action(&html) {
+                        *otp_action = Some(resolve_relative_url(&landed_url, &a));
+                    }
+                    if let Some(t) = extract_html_input_value(&html, "__RequestVerificationToken") {
+                        *vt = t;
+                    }
+                    *ck = cookies.clone();
+                    *created_at = Instant::now();
+                }
+            }
+            return Err(BrokerError::AuthFailed(page_msg.unwrap_or_else(|| {
+                format!("کد تایید {broker_label_fa} پذیرفته نشد؛ کد صحیح یا کد پیامک جدید را وارد کنید")
+            })));
+        }
+
+        let debug_path = save_login_debug_html(self.kind, "otp_result", &landed_url, status.as_u16(), &html);
+        Err(BrokerError::AuthFailed(format!(
+            "{} (آدرس: {landed_url}){}",
+            page_msg.unwrap_or_else(|| {
+                format!("کد مجوز OIDC پس از تایید OTP {broker_label_fa} دریافت نشد")
             }),
-        ))
+            debug_path
+                .map(|p| format!(" — فایل عیب‌یابی: {p}"))
+                .unwrap_or_default()
+        )))
     }
 }
 
@@ -7248,6 +7517,129 @@ mod tests {
         assert_eq!(form.get("Password").map(String::as_str), Some("p@123"));
         assert_eq!(form.get("__RequestVerificationToken").map(String::as_str), Some("rv-waf-1"));
         assert!(seen_ua.read().unwrap().starts_with("Mozilla/5.0"), "expected standard browser UA");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn agah_pin_otp_page_full_form_replay_and_retry() {
+        let otp_page = |otp_login: &str, err: &str| {
+            format!(
+                r#"<!doctype html><html><body>
+                <form method="post" action="/Account/LoginOtp?handler=Verify">
+                    {err}
+                    <input type="hidden" id="duration" value="120" />
+                    <div class="flex">
+                        <input type="text" inputmode="numeric" maxlength="1" class="otp-input form-input" />
+                        <input type="text" inputmode="numeric" maxlength="1" class="otp-input form-input" />
+                        <input type="text" inputmode="numeric" maxlength="1" class="otp-input form-input" />
+                        <input type="text" inputmode="numeric" maxlength="1" class="otp-input form-input" />
+                        <input type="text" inputmode="numeric" maxlength="1" class="otp-input form-input" />
+                    </div>
+                    <input type="hidden" id="otpValue" name="OtpValue" />
+                    <input type="hidden" id="OtpLogin" name="OtpLogin" value="{otp_login}" />
+                    <input type="hidden" id="ReturnUrl" name="ReturnUrl" value="/connect/authorize/callback?client_id=tse_online_client_spa" />
+                    <button type="button" id="verify-otp-btn" class="primary-btn">تایید</button>
+                    <input name="__RequestVerificationToken" type="hidden" value="rv-otp-{otp_login}" />
+                </form></body></html>"#
+            )
+        };
+        let seen_otp_posts = Arc::new(RwLock::new(Vec::<HashMap<String, String>>::new()));
+        let sop = Arc::clone(&seen_otp_posts);
+
+        let (base_url, handle) = spawn_mock_server(move |req| {
+            let path_only = req.path.split('?').next().unwrap_or("");
+            match (req.method.as_str(), path_only) {
+                ("GET", "/connect/authorize") => MockHttpResp::html(302, "")
+                    .with_header("Location", "/Account/Login?ReturnUrl=%2Fconnect%2Fauthorize%2Fcallback"),
+                ("GET", "/Account/Login") => MockHttpResp::html(
+                    200,
+                    r#"<form method="post" action="/?handler=Login">
+                        <input name="Username" type="text" />
+                        <input name="Password" type="password" />
+                        <input name="Captcha" type="text" />
+                        <input name="CapId" type="hidden" />
+                        <input name="__RequestVerificationToken" type="hidden" value="rv-login" />
+                    </form>"#,
+                ),
+                ("GET", "/Captcha/Captcha") => MockHttpResp::json(
+                    200,
+                    json!({ "base64": "iVBORw0KGgoAAAANSUhEUg==", "id": "cap-1" }),
+                ),
+                ("POST", "/") => MockHttpResp::html(302, "")
+                    .with_header("Location", "/Account/LoginOtp?ReturnUrl=%2Fconnect%2Fauthorize%2Fcallback")
+                    .with_header("Set-Cookie", "agah.2fa=pending; HttpOnly"),
+                ("GET", "/Account/LoginOtp") => MockHttpResp::html(200, &otp_page("tok-1", "")),
+                ("POST", "/Account/LoginOtp") => {
+                    let form = parse_form_urlencoded(&req.body);
+                    sop.write().unwrap().push(form.clone());
+                    let ok = form.get("OtpValue").map(String::as_str) == Some("12345")
+                        && form.get("OtpLogin").map(String::as_str) == Some("tok-2")
+                        && form.get("__RequestVerificationToken").map(String::as_str) == Some("rv-otp-tok-2")
+                        && req.headers.get("cookie").is_some_and(|c| c.contains("agah.2fa=pending"));
+                    if ok {
+                        MockHttpResp::html(
+                            200,
+                            r#"<html><head><meta http-equiv="refresh" content="0;url=/connect/authorize/callback?client_id=tse_online_client_spa" /></head><body>در حال انتقال...</body></html>"#,
+                        )
+                        .with_header("Set-Cookie", "agah.auth=done; HttpOnly")
+                    } else {
+                        MockHttpResp::html(
+                            200,
+                            &otp_page("tok-2", r#"<div class="text-danger">کد وارد شده صحیح نمی‌باشد</div>"#),
+                        )
+                    }
+                }
+                ("GET", "/connect/authorize/callback") => {
+                    let cookie = req.headers.get("cookie").cloned().unwrap_or_default();
+                    if cookie.contains("agah.auth=done") {
+                        MockHttpResp::html(302, "")
+                            .with_header("Location", "https://online.agah.com?code=agah-otp-code")
+                    } else {
+                        MockHttpResp::html(302, "").with_header("Location", "/Account/Login")
+                    }
+                }
+                ("POST", "/connect/token") => {
+                    MockHttpResp::json(200, json!({ "access_token": "oidc.agah.otp" }))
+                }
+                ("POST", "/api/v1/users/oidc-authenticate") => MockHttpResp::json(
+                    200,
+                    json!({ "errorCode": -1, "data": { "accessToken": "agah.oms.otp", "bourseCode": "AGH-5" } }),
+                ),
+                _ => MockHttpResp::text(404, "not found"),
+            }
+        })
+        .await;
+
+        let mut cfg = BrokerEndpointConfig::default_for(BrokerKind::AgahWeb);
+        cfg.dry_run = false;
+        cfg.web_login_url = Some(base_url.clone());
+        cfg.api_base_url = Some(base_url);
+        let adapter = HttpBrokerAdapter::new(cfg);
+        let acc = Account::new("آگاه".into(), "سهام".into(), BrokerKind::AgahWeb, "u".into(), "p".into());
+
+        assert!(matches!(
+            adapter.login(&acc, None).await.unwrap_err(),
+            BrokerError::CaptchaRequired { .. }
+        ));
+        let otp_err = adapter.login(&acc, Some("4321")).await.unwrap_err();
+        assert!(matches!(otp_err, BrokerError::OtpRequired { .. }), "got {otp_err:?}");
+
+        // First attempt is rejected (stale OtpLogin): page error is surfaced and the step stays open
+        let wrong = adapter.submit_otp(&acc, "12345").await.unwrap_err().to_string();
+        assert!(wrong.contains("صحیح نمی"), "got {wrong}");
+
+        // Retry replays the refreshed hidden tokens + OtpValue and follows the meta-refresh page
+        let sess = adapter.submit_otp(&acc, "12345").await.unwrap();
+        assert_eq!(sess.token, "agah.oms.otp");
+        assert_eq!(sess.bourse_code.as_deref(), Some("AGH-5"));
+
+        let posts = seen_otp_posts.read().unwrap().clone();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0].get("OtpValue").map(String::as_str), Some("12345"));
+        assert_eq!(posts[0].get("OtpLogin").map(String::as_str), Some("tok-1"));
+        assert_eq!(posts[1].get("OtpLogin").map(String::as_str), Some("tok-2"));
+        assert!(!posts[1].contains_key("Code"), "must not invent a Code field: {:?}", posts[1]);
 
         handle.abort();
     }
