@@ -448,6 +448,9 @@ pub struct OrderResult {
     pub account_title: String,
     pub broker: BrokerKind,
     pub symbol_isin: String,
+    /// Persian symbol name (e.g. «فولاد») for log display; empty for legacy rows.
+    #[serde(default)]
+    pub symbol_name: String,
     pub side: OrderSide,
     pub price: i64,
     pub quantity: i64,

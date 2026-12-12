@@ -64,7 +64,7 @@ type StopAfterUnit = "orders" | "seconds";
 type StopOnAcceptMode = "none" | "per_account" | "all_accounts";
 type LogFilter = "all" | "success" | "error" | "warning" | "info";
 type LogKind = "success" | "error" | "warning" | "info";
-type LogSortKey = "time" | "text" | "duration" | "kind";
+type LogSortKey = "time" | "text" | "symbol" | "quantity" | "price" | "duration" | "kind";
 
 interface AppLogEntry {
   id: string;
@@ -76,6 +76,10 @@ interface AppLogEntry {
 
 interface LogRow extends AppLogEntry {
   dry: boolean;
+  symbol: string | null;
+  side: OrderSide | null;
+  quantity: number | null;
+  price: number | null;
 }
 
 const LOG_KIND_LABEL: Record<LogKind, string> = {
@@ -250,6 +254,7 @@ interface OrderResult {
   account_title: string;
   broker: string;
   symbol_isin: string;
+  symbol_name?: string;
   side: OrderSide;
   price: number;
   quantity: number;
@@ -698,27 +703,35 @@ export default function App() {
   }, [brokers]);
 
   const filteredLogs = useMemo<LogRow[]>(() => {
-    const sideFa = (s: OrderSide) => (s === "buy" ? "خرید" : "فروش");
     const rows: LogRow[] = [
       ...orderLogs.map((l) => ({
         id: `o-${l.id}`,
         ts: Date.parse(l.timestamp) || 0,
-        text: `${l.account_title} (${brokerMap[l.broker]?.display_name_fa ?? l.broker}) — ${sideFa(
-          l.side
-        )} ${l.symbol_isin} · ${l.quantity.toLocaleString("fa-IR")} سهم @ ${l.price.toLocaleString(
-          "fa-IR"
-        )} — ${l.message}`,
+        text: `${l.account_title} (${brokerMap[l.broker]?.display_name_fa ?? l.broker}) — ${l.message}${
+          l.broker_order_id ? ` (شماره سفارش: ${l.broker_order_id})` : ""
+        }`,
         duration_ms: l.latency_ms,
         kind: (l.success ? "success" : "error") as LogKind,
         dry: l.dry_run,
+        symbol: l.symbol_name?.trim() || l.symbol_isin,
+        side: l.side,
+        quantity: l.quantity,
+        price: l.price,
       })),
-      ...appLogs.map((a) => ({ ...a, dry: false })),
+      ...appLogs.map((a) => ({
+        ...a,
+        dry: false,
+        symbol: null,
+        side: null,
+        quantity: null,
+        price: null,
+      })),
     ];
     const q = logSearch.trim().toLowerCase();
     const filtered = rows.filter(
       (r) =>
         (logFilter === "all" || r.kind === logFilter) &&
-        (!q || r.text.toLowerCase().includes(q))
+        (!q || r.text.toLowerCase().includes(q) || (r.symbol ?? "").toLowerCase().includes(q))
     );
     const dir = logSort.dir === "asc" ? 1 : -1;
     filtered.sort((a, b) => {
@@ -726,6 +739,15 @@ export default function App() {
       switch (logSort.key) {
         case "text":
           c = a.text.localeCompare(b.text, "fa");
+          break;
+        case "symbol":
+          c = (a.symbol ?? "").localeCompare(b.symbol ?? "", "fa");
+          break;
+        case "quantity":
+          c = (a.quantity ?? -1) - (b.quantity ?? -1);
+          break;
+        case "price":
+          c = (a.price ?? -1) - (b.price ?? -1);
           break;
         case "duration":
           c = (a.duration_ms ?? -1) - (b.duration_ms ?? -1);
@@ -745,7 +767,7 @@ export default function App() {
     setLogSort((prev) =>
       prev.key === key
         ? { key, dir: prev.dir === "asc" ? "desc" : "asc" }
-        : { key, dir: key === "time" || key === "duration" ? "desc" : "asc" }
+        : { key, dir: key === "time" || key === "duration" || key === "quantity" || key === "price" ? "desc" : "asc" }
     );
   };
 
@@ -1776,13 +1798,15 @@ export default function App() {
   };
 
   const handleExportLogs = () => {
-    const header = "زمان\tمتن\tمدت (ms)\tنوع پیام";
+    const header = "زمان\tمتن\tنماد\tنوع سفارش\tتعداد\tقیمت ارسالی\tمدت (ms)\tنوع پیام";
     const lines = filteredLogs.map(
       (r) =>
         `${new Date(r.ts).toLocaleDateString("fa-IR")} ${formatLogTime(r.ts)}\t${r.text.replace(
           /\s+/g,
           " "
-        )}\t${r.duration_ms ?? ""}\t${LOG_KIND_LABEL[r.kind]}`
+        )}\t${r.symbol ?? ""}\t${r.side ? (r.side === "buy" ? "خرید" : "فروش") : ""}\t${
+          r.quantity ?? ""
+        }\t${r.price ?? ""}\t${r.duration_ms ?? ""}\t${LOG_KIND_LABEL[r.kind]}`
     );
     navigator.clipboard?.writeText([header, ...lines].join("\n"));
     setToast(`${filteredLogs.length.toLocaleString("fa-IR")} ردیف لاگ در کلیپ‌بورد کپی شد`);
@@ -2994,9 +3018,12 @@ export default function App() {
                 <tr className="border-b border-[var(--border)]">
                   {(
                     [
-                      { key: "time", label: "زمان", cls: "w-32" },
+                      { key: "time", label: "زمان", cls: "w-28" },
                       { key: "text", label: "متن", cls: "" },
-                      { key: "duration", label: "مدت", cls: "w-24" },
+                      { key: "symbol", label: "نماد", cls: "w-32" },
+                      { key: "quantity", label: "تعداد", cls: "w-24" },
+                      { key: "price", label: "قیمت ارسالی", cls: "w-28" },
+                      { key: "duration", label: "مدت", cls: "w-20" },
                       { key: "kind", label: "نوع پیام", cls: "w-28" },
                     ] as { key: LogSortKey; label: string; cls: string }[]
                   ).map((col) => {
@@ -3043,6 +3070,33 @@ export default function App() {
                       {formatLogTime(log.ts)}
                     </td>
                     <td className="p-2 text-[var(--fg)] break-words">{log.text}</td>
+                    <td className="p-2 whitespace-nowrap">
+                      {log.symbol ? (
+                        <span className="inline-flex items-center gap-1">
+                          {log.side && (
+                            <span
+                              className={cn(
+                                "rounded px-1 py-0.5 text-[10px] font-semibold",
+                                log.side === "buy"
+                                  ? "bg-[var(--accent-soft)] text-[var(--accent-fg)]"
+                                  : "bg-[var(--danger-soft)] text-[var(--danger-fg)]"
+                              )}
+                            >
+                              {log.side === "buy" ? "خرید" : "فروش"}
+                            </span>
+                          )}
+                          <span className="font-semibold text-[var(--fg)]">{log.symbol}</span>
+                        </span>
+                      ) : (
+                        <span className="text-[var(--fg-subtle)]">—</span>
+                      )}
+                    </td>
+                    <td className="p-2 tabular-nums whitespace-nowrap text-[var(--fg)]">
+                      {log.quantity !== null ? log.quantity.toLocaleString("fa-IR") : "—"}
+                    </td>
+                    <td className="p-2 tabular-nums whitespace-nowrap text-[var(--fg)]">
+                      {log.price !== null ? log.price.toLocaleString("fa-IR") : "—"}
+                    </td>
                     <td className="p-2 font-mono tabular-nums text-[var(--alchemy-fg)] whitespace-nowrap">
                       {log.duration_ms !== null ? `${log.duration_ms} ms` : "—"}
                     </td>
@@ -3055,7 +3109,7 @@ export default function App() {
                 ))}
                 {filteredLogs.length === 0 && (
                   <tr>
-                    <td colSpan={4} className="p-8 text-center text-[var(--fg-subtle)]">
+                    <td colSpan={7} className="p-8 text-center text-[var(--fg-subtle)]">
                       <Activity size={16} className="mx-auto mb-1 opacity-60" />
                       {logSearch || logFilter !== "all"
                         ? "رویدادی با این فیلتر پیدا نشد."
@@ -3104,7 +3158,7 @@ export default function App() {
 
         <div className="flex items-center gap-2">
           <span className="text-[var(--fg-muted)]">نسخه:</span>
-          <Badge variant="alchemy">0.6.7</Badge>
+          <Badge variant="alchemy">0.6.8</Badge>
         </div>
       </footer>
 

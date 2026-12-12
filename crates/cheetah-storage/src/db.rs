@@ -994,6 +994,7 @@ mod tests {
             account_title: acc.title.clone(),
             broker: acc.broker,
             symbol_isin: "IRO1FOLD0001".into(),
+            symbol_name: "فولاد".into(),
             side: OrderSide::Buy,
             price: 10000,
             quantity: 500,
