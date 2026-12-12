@@ -117,6 +117,16 @@ enum PendingLoginChallenge {
         cookies: Vec<(String, String)>,
         created_at: Instant,
     },
+    /// Agah TSE-online two-factor step (`errorCode: 3007 TwoFactorLogin` from `oidc-authenticate`):
+    /// SMS is requested via `POST /api/v1/users/sendLoginOtp {Identifier}` and confirmed via
+    /// `POST /api/v1/users/verifyTfaOtp {otp, Identifier}`.
+    AgahTfa {
+        oidc_token: String,
+        tfa_token: String,
+        cookie_header: Option<String>,
+        cookies: Vec<(String, String)>,
+        created_at: Instant,
+    },
     FarabiOidc {
         authority: String,
         code_verifier: String,
@@ -139,6 +149,7 @@ impl PendingLoginChallenge {
             Self::Tadbir { created_at, .. }
             | Self::MofidOidc { created_at, .. }
             | Self::AgahOidc { created_at, .. }
+            | Self::AgahTfa { created_at, .. }
             | Self::FarabiOidc { created_at, .. }
             | Self::Nahayat { created_at, .. } => *created_at,
         }
@@ -149,6 +160,7 @@ impl PendingLoginChallenge {
             Self::Tadbir { cookies, .. }
             | Self::MofidOidc { cookies, .. }
             | Self::AgahOidc { cookies, .. }
+            | Self::AgahTfa { cookies, .. }
             | Self::FarabiOidc { cookies, .. }
             | Self::Nahayat { cookies, .. } => cookies.clone(),
         }
@@ -1990,30 +2002,34 @@ impl HttpBrokerAdapter {
             })
     }
 
-    async fn exchange_agah_oidc_session(
+    /// POSTs JSON to an Agah TSE-online API endpoint exactly like the official web client
+    /// (`Authorizationoidc: Bearer <oidc_token>` added by its HTTP interceptor).
+    async fn agah_api_post(
         &self,
         cfg: &BrokerEndpointConfig,
+        url: &str,
         oidc_access_token: &str,
         cookie_header: Option<&str>,
-    ) -> Result<(String, Option<String>), BrokerError> {
+        payload: &Value,
+    ) -> Result<Value, BrokerError> {
         let api_base = Self::effective_api_base(cfg)?;
-        let exchange_url = Self::join_url(&api_base, "/api/v1/users/oidc-authenticate");
         let origin_base = Self::effective_web_login_base(cfg).unwrap_or_else(|_| api_base.clone());
 
         let mut req = self
             .client
-            .post(&exchange_url)
-            .header("Accept", "application/json")
+            .post(url)
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Accept-Language", "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7")
             .header("Origin", &origin_base)
             .header("Referer", format!("{origin_base}/"))
             .header("Authorizationoidc", format!("Bearer {oidc_access_token}"))
-            .json(&json!({ "clientKey": AGAH_CLIENT_KEY }));
+            .json(payload);
         if let Some(c) = cookie_header.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.header("Cookie", c);
         }
 
         let resp = req.send().await.map_err(|e| {
-            BrokerError::AuthFailed(format!("خطا در تبادل توکن OIDC آگاه با {exchange_url}: {e}"))
+            BrokerError::AuthFailed(format!("خطا در ارتباط با سرور آگاه ({url}): {e}"))
         })?;
         let status = resp.status();
         let ct = resp
@@ -2023,27 +2039,109 @@ impl HttpBrokerAdapter {
             .map(str::to_string);
         let body = resp.text().await.unwrap_or_default();
 
-        if !status.is_success() {
-            return Err(BrokerError::AuthFailed(Self::format_http_diagnostic(
-                self.kind,
-                &exchange_url,
-                status,
-                ct.as_deref(),
-                &body,
-            )));
-        }
         if Self::is_html_response(ct.as_deref(), &body) {
-            return Err(BrokerError::AuthFailed(format!(
-                "پاسخ HTML به جای JSON از {exchange_url} دریافت شد"
-            )));
+            return Err(BrokerError::AuthFailed(if status.is_success() {
+                format!("پاسخ HTML به جای JSON از {url} دریافت شد")
+            } else {
+                Self::format_http_diagnostic(self.kind, url, status, ct.as_deref(), &body)
+            }));
         }
-        let val: Value = serde_json::from_str(&body).map_err(|e| {
-            BrokerError::Protocol(format!(
-                "پاسخ غیرJSON از {exchange_url}: {e} — {}",
+        match serde_json::from_str::<Value>(&body) {
+            // Agah returns JSON envelopes ({errorCode, message}) even on HTTP 4xx — let caller read them.
+            Ok(val) if val.get("errorCode").is_some() || status.is_success() => Ok(val),
+            Ok(_) | Err(_) if !status.is_success() => Err(BrokerError::AuthFailed(
+                Self::format_http_diagnostic(self.kind, url, status, ct.as_deref(), &body),
+            )),
+            Ok(val) => Ok(val),
+            Err(e) => Err(BrokerError::Protocol(format!(
+                "پاسخ غیرJSON از {url}: {e} — {}",
                 Self::clean_excerpt(&body, 140)
-            ))
-        })?;
+            ))),
+        }
+    }
 
+    /// Requests Agah's two-factor SMS (`POST /api/v1/users/sendLoginOtp {Identifier}`).
+    async fn send_agah_tfa_otp(
+        &self,
+        cfg: &BrokerEndpointConfig,
+        oidc_access_token: &str,
+        cookie_header: Option<&str>,
+        tfa_token: &str,
+    ) -> Result<String, BrokerError> {
+        let api_base = Self::effective_api_base(cfg)?;
+        let url = Self::join_url(&api_base, "/api/v1/users/sendLoginOtp");
+        let val = self
+            .agah_api_post(
+                cfg,
+                &url,
+                oidc_access_token,
+                cookie_header,
+                &json!({ "Identifier": tfa_token }),
+            )
+            .await?;
+        let msg = val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let ok = val.get("isSuccess").and_then(|v| v.as_bool()).unwrap_or(false)
+            || matches!(val.get("errorCode").and_then(|v| v.as_i64()), Some(-1) | Some(0));
+        if ok {
+            Ok(msg.unwrap_or_else(|| {
+                "رمز یکبار مصرف به شماره موبایل شما ارسال شد؛ کد پیامکی آگاه را وارد کنید".into()
+            }))
+        } else {
+            Err(BrokerError::AuthFailed(msg.unwrap_or_else(|| {
+                format!(
+                    "ارسال پیامک تایید آگاه ناموفق بود: {}",
+                    Self::clean_excerpt(&val.to_string(), 140)
+                )
+            })))
+        }
+    }
+
+    async fn exchange_agah_oidc_session(
+        &self,
+        account: &Account,
+        cfg: &BrokerEndpointConfig,
+        oidc_access_token: &str,
+        cookie_header: Option<&str>,
+    ) -> Result<(String, Option<String>), BrokerError> {
+        let api_base = Self::effective_api_base(cfg)?;
+        let exchange_url = Self::join_url(&api_base, "/api/v1/users/oidc-authenticate");
+        let val = self
+            .agah_api_post(
+                cfg,
+                &exchange_url,
+                oidc_access_token,
+                cookie_header,
+                &json!({ "clientKey": AGAH_CLIENT_KEY }),
+            )
+            .await?;
+        self.handle_agah_login_response(
+            account,
+            cfg,
+            &exchange_url,
+            oidc_access_token,
+            cookie_header,
+            &val,
+        )
+        .await
+    }
+
+    /// Mirrors Agah web client's `handleLoginResponse` (used for both `oidc-authenticate`
+    /// and `verifyTfaOtp`): `-1` = success, `3007` = SMS two-factor, `9003` = wrong SMS code.
+    async fn handle_agah_login_response(
+        &self,
+        account: &Account,
+        cfg: &BrokerEndpointConfig,
+        exchange_url: &str,
+        oidc_access_token: &str,
+        cookie_header: Option<&str>,
+        val: &Value,
+    ) -> Result<(String, Option<String>), BrokerError> {
+        let body = val.to_string();
         let msg = val
             .get("message")
             .and_then(|v| v.as_str())
@@ -2057,13 +2155,52 @@ impl HttpBrokerAdapter {
                     .map(|s| s.eq_ignore_ascii_case("TwoFactorLogin"))
                     .unwrap_or(false);
             if is_two_factor {
-                return Err(BrokerError::OtpRequired {
-                    contact_point: "otp".into(),
-                    destination: None,
-                    detail: msg.unwrap_or_else(|| {
-                        "کد تایید دو مرحله‌ای کارگزاری آگاه مورد نیاز است".into()
+                let tfa_token = val
+                    .get("data")
+                    .and_then(|d| d.get("token").or_else(|| d.get("identifier")))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        BrokerError::AuthFailed(
+                            "آگاه ورود دو مرحله‌ای خواست اما شناسه تایید (data.token) را برنگرداند"
+                                .into(),
+                        )
+                    })?;
+                let sent = self
+                    .send_agah_tfa_otp(cfg, oidc_access_token, cookie_header, &tfa_token)
+                    .await;
+                self.set_pending_challenge(
+                    &account.id,
+                    PendingLoginChallenge::AgahTfa {
+                        oidc_token: oidc_access_token.to_string(),
+                        tfa_token,
+                        cookie_header: cookie_header.map(str::to_string),
+                        cookies: Vec::new(),
+                        created_at: Instant::now(),
+                    },
+                );
+                return match sent {
+                    Ok(detail) => Err(BrokerError::OtpRequired {
+                        contact_point: "sms".into(),
+                        destination: None,
+                        detail,
                     }),
-                });
+                    Err(e) => Err(BrokerError::AuthFailed(format!(
+                        "ورود دو مرحله‌ای آگاه: {e}"
+                    ))),
+                };
+            }
+            let is_wrong_otp = err_code.as_i64() == Some(9003)
+                || err_code
+                    .as_str()
+                    .map(|s| s.eq_ignore_ascii_case("WrongVerificationCode"))
+                    .unwrap_or(false);
+            if is_wrong_otp {
+                return Err(BrokerError::AuthFailed(msg.unwrap_or_else(|| {
+                    "کد پیامکی آگاه نادرست است؛ کد صحیح را دوباره وارد کنید".into()
+                })));
             }
             let is_none = matches!(err_code.as_i64(), Some(-1) | Some(0))
                 || err_code
@@ -2080,7 +2217,7 @@ impl HttpBrokerAdapter {
             }
         }
 
-        let data = val.get("data").unwrap_or(&val);
+        let data = val.get("data").unwrap_or(val);
         let oms_token = data
             .get("accessToken")
             .or_else(|| data.get("token"))
@@ -2802,7 +2939,7 @@ impl HttpBrokerAdapter {
                     .await?;
                 let cookie_hdr = Self::format_cookie_header(&cookies);
                 let (token, bourse_code) = self
-                    .exchange_agah_oidc_session(cfg, &oidc_token, cookie_hdr.as_deref())
+                    .exchange_agah_oidc_session(account, cfg, &oidc_token, cookie_hdr.as_deref())
                     .await?;
                 self.clear_pending_challenge(&account.id);
                 return Ok(SessionState {
@@ -2924,7 +3061,7 @@ impl HttpBrokerAdapter {
                     .await?;
                 let cookie_hdr = Self::format_cookie_header(&cookies);
                 let (token, bourse_code) = self
-                    .exchange_agah_oidc_session(cfg, &oidc_token, cookie_hdr.as_deref())
+                    .exchange_agah_oidc_session(account, cfg, &oidc_token, cookie_hdr.as_deref())
                     .await?;
                 self.clear_pending_challenge(&account.id);
                 return Ok(SessionState {
@@ -2955,7 +3092,7 @@ impl HttpBrokerAdapter {
                     .await?;
                 let cookie_hdr = Self::format_cookie_header(&cookies);
                 let (token, bourse_code) = self
-                    .exchange_agah_oidc_session(cfg, &oidc_token, cookie_hdr.as_deref())
+                    .exchange_agah_oidc_session(account, cfg, &oidc_token, cookie_hdr.as_deref())
                     .await?;
                 self.clear_pending_challenge(&account.id);
                 return Ok(SessionState {
@@ -4214,13 +4351,57 @@ impl BrokerAdapter for HttpBrokerAdapter {
                     )
                     .await?;
                 let (oms_token, bourse_code) = self
-                    .exchange_agah_oidc_session(&cfg, &session.token, session.cookie_header.as_deref())
+                    .exchange_agah_oidc_session(
+                        account,
+                        &cfg,
+                        &session.token,
+                        session.cookie_header.as_deref(),
+                    )
                     .await?;
                 session.token = oms_token;
                 if bourse_code.is_some() {
                     session.bourse_code = bourse_code;
                 }
                 Ok(session)
+            }
+            PendingLoginChallenge::AgahTfa {
+                oidc_token,
+                tfa_token,
+                cookie_header,
+                ..
+            } => {
+                let api_base = Self::effective_api_base(&cfg)?;
+                let verify_url = Self::join_url(&api_base, "/api/v1/users/verifyTfaOtp");
+                let val = self
+                    .agah_api_post(
+                        &cfg,
+                        &verify_url,
+                        &oidc_token,
+                        cookie_header.as_deref(),
+                        &json!({ "otp": otp_trimmed, "Identifier": tfa_token }),
+                    )
+                    .await?;
+                let (oms_token, bourse_code) = self
+                    .handle_agah_login_response(
+                        account,
+                        &cfg,
+                        &verify_url,
+                        &oidc_token,
+                        cookie_header.as_deref(),
+                        &val,
+                    )
+                    .await?;
+                self.clear_pending_challenge(&account.id);
+                Ok(SessionState {
+                    account_id: account.id.clone(),
+                    broker: self.kind,
+                    token: oms_token,
+                    cookie_header,
+                    buying_power: account.buying_power,
+                    bourse_code: bourse_code.or_else(|| account.bourse_code.clone()),
+                    logged_in_at: Utc::now(),
+                    dry_run: false,
+                })
             }
             PendingLoginChallenge::FarabiOidc {
                 authority,
@@ -6585,6 +6766,44 @@ mod tests {
                         )
                     }
                 }
+                ("POST", "/api/v1/users/sendLoginOtp") => {
+                    let v: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+                    assert_eq!(v["Identifier"], "tfa-1");
+                    assert_eq!(
+                        req.headers.get("authorizationoidc").map(String::as_str),
+                        Some("Bearer oidc.agah.1")
+                    );
+                    MockHttpResp::json(
+                        200,
+                        json!({ "isSuccess": true, "errorCode": -1, "message": "رمز یکبار مصرف ارسال شد" }),
+                    )
+                }
+                ("POST", "/api/v1/users/verifyTfaOtp") => {
+                    let v: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+                    assert_eq!(v["Identifier"], "tfa-1");
+                    assert_eq!(
+                        req.headers.get("authorizationoidc").map(String::as_str),
+                        Some("Bearer oidc.agah.1")
+                    );
+                    if v["otp"] == "12345" {
+                        MockHttpResp::json(
+                            200,
+                            json!({
+                                "errorCode": -1,
+                                "data": {
+                                    "accessToken": "agah.oms.v2",
+                                    "bourseCode": "AGH-77",
+                                    "userIdentifier": "uid-77"
+                                }
+                            }),
+                        )
+                    } else {
+                        MockHttpResp::json(
+                            400,
+                            json!({ "isSuccess": false, "errorCode": 9003, "message": "کد تایید اشتباه است" }),
+                        )
+                    }
+                }
                 ("GET", "/api/v1/financialaccounts/balances") => {
                     assert_eq!(
                         req.headers.get("authorizationoidc").map(String::as_str),
@@ -6630,9 +6849,18 @@ mod tests {
         let adapter = HttpBrokerAdapter::new(cfg);
         let acc = Account::new("آگاه".into(), "سهام".into(), BrokerKind::AgahWeb, "u".into(), "p".into());
 
-        // TwoFactorLogin surfaces as OtpRequired
+        // TwoFactorLogin (3007) auto-requests the SMS and surfaces as OtpRequired
         let err = adapter.login(&acc, None).await.unwrap_err();
-        assert!(matches!(err, BrokerError::OtpRequired { .. }));
+        assert!(matches!(err, BrokerError::OtpRequired { .. }), "got {err:?}");
+
+        // Wrong SMS code (9003) keeps the pending step so the user can retry
+        let wrong = adapter.submit_otp(&acc, "00000").await.unwrap_err();
+        assert!(wrong.to_string().contains("اشتباه"), "got {wrong}");
+
+        // Correct SMS code completes login through verifyTfaOtp
+        let tfa_sess = adapter.submit_otp(&acc, "12345").await.unwrap();
+        assert_eq!(tfa_sess.token, "agah.oms.v2");
+        assert_eq!(tfa_sess.bourse_code.as_deref(), Some("AGH-77"));
 
         // Normal OIDC exchange succeeds and yields OMS accessToken
         two_factor.store(false, std::sync::atomic::Ordering::SeqCst);

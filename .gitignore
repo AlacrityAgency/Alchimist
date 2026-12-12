@@ -1,4 +1,5 @@
 /target
+/target-build
 **/target
 **/node_modules
 **/dist

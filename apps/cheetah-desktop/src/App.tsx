@@ -10,8 +10,10 @@ import {
   Calculator,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Clock,
   Copy,
   Download,
@@ -541,6 +543,7 @@ export default function App() {
   const [ntpOffsetMs, setNtpOffsetMs] = useState(0);
   const [ntpSynced, setNtpSynced] = useState(false);
   const [logFilter, setLogFilter] = useState<LogFilter>("all");
+  const [panelsCollapsed, setPanelsCollapsed] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -2053,9 +2056,14 @@ export default function App() {
       </header>
 
       {/* MAIN COCKPIT BODY */}
-      <main className="flex flex-1 flex-col gap-2.5 overflow-hidden p-2.5">
+      <main className="flex flex-1 flex-col gap-2.5 overflow-y-auto overflow-x-hidden p-2.5">
         {/* ROW 2: Dual Panels */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 shrink-0">
+        <div
+          className={cn(
+            "grid grid-cols-1 lg:grid-cols-2 gap-2.5 shrink-0",
+            panelsCollapsed && "hidden"
+          )}
+        >
           {/* RIGHT PANEL: اطلاعات سفارش */}
           <section
             style={{ boxShadow: "var(--shadow-card)" }}
@@ -2750,9 +2758,18 @@ export default function App() {
         {/* ROW 4: Bottom Live Log Panel */}
         <section
           style={{ boxShadow: "var(--shadow-card)" }}
-          className="flex flex-1 min-h-0 rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden"
+          className="flex flex-1 min-h-[240px] rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden"
         >
           <div className="flex w-10 shrink-0 flex-col items-center gap-1.5 border-l border-[var(--border-soft)] bg-[var(--surface-alt)] py-2">
+            <Button
+              variant={panelsCollapsed ? "alchemy" : "ghost"}
+              size="icon"
+              onClick={() => setPanelsCollapsed((v) => !v)}
+              title={panelsCollapsed ? "نمایش پنل‌های سفارش و زمان‌بندی" : "پنهان کردن پنل‌ها برای نمایش بزرگ لاگ"}
+              aria-label="نمایش یا پنهان کردن پنل‌ها"
+            >
+              {panelsCollapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+            </Button>
             <Button
               variant="ghost"
               size="icon"
@@ -2874,7 +2891,7 @@ export default function App() {
 
         <div className="flex items-center gap-2">
           <span className="text-[var(--fg-muted)]">نسخه:</span>
-          <Badge variant="alchemy">0.6.5</Badge>
+          <Badge variant="alchemy">0.6.6</Badge>
         </div>
       </footer>
 
