@@ -6,6 +6,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrokerKind {
+    #[serde(alias = "mofid_easytrader")]
     MofidEasyTrader,
     MofidTitan,
     AgahWeb,
@@ -13,7 +14,9 @@ pub enum BrokerKind {
     ExirWeb,
     ExirOld,
     FarabiHelium,
+    #[serde(alias = "nahayat_neotrader")]
     NahayatNeoTrader,
+    #[serde(alias = "nahayat_naharokh")]
     NahayatNahaRokh,
     OnlinePlus,
     BidarTrader,
@@ -1100,5 +1103,20 @@ mod tests {
         assert!(BrokerKind::MofidEasyTrader.matches_cookie_domain(".emofid.com."));
         assert!(!is_valid_dns_hostname(&format!("{}.com", "a".repeat(64))));
         assert!(!is_valid_dns_hostname("localhost"));
+    }
+
+    #[test]
+    fn test_broker_kind_id_and_snake_case_serde_roundtrip() {
+        for &kind in BrokerKind::ALL.iter() {
+            let from_id: BrokerKind =
+                serde_json::from_str(&format!("\"{}\"", kind.id())).unwrap_or_else(|e| {
+                    panic!("failed to deserialize id {:?} for {kind:?}: {e}", kind.id())
+                });
+            assert_eq!(from_id, kind);
+
+            let encoded = serde_json::to_string(&kind).unwrap();
+            let round_trip: BrokerKind = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(round_trip, kind);
+        }
     }
 }

@@ -493,7 +493,7 @@ export default function App() {
   const [symbols, setSymbols] = useState<SymbolInfo[]>([]);
 
   // Active Account bar fields
-  const [barBroker, setBarBroker] = useState("mofid_easytrader");
+  const [barBroker, setBarBroker] = useState("mofid_easy_trader");
   const [barUsername, setBarUsername] = useState("");
   const [barPassword, setBarPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -2874,7 +2874,7 @@ export default function App() {
 
         <div className="flex items-center gap-2">
           <span className="text-[var(--fg-muted)]">نسخه:</span>
-          <Badge variant="alchemy">0.6.2</Badge>
+          <Badge variant="alchemy">0.6.3</Badge>
         </div>
       </footer>
 

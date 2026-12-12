@@ -1,4 +1,4 @@
-# Alchimist (v0.6.2)
+# Alchimist (v0.6.3)
 
 Clean-room multi-account trading & high-precision SarKhati desktop terminal built with **Rust**, **Tokio**, **SQLite**, and **Tauri v2** (React + TypeScript + Tailwind CSS v4, RTL Persian UI with Light/Dark themes).
 

@@ -773,7 +773,7 @@ pub struct HttpBrokerAdapter {
 impl HttpBrokerAdapter {
     pub fn new(config: BrokerEndpointConfig) -> Self {
         let timeout = Duration::from_millis(config.timeout_ms.max(1000));
-        let ua = "Alchimist/0.6.2 (Clean-Room Desktop Client)";
+        let ua = "Alchimist/0.6.3 (Clean-Room Desktop Client)";
         let client = Client::builder()
             .tcp_nodelay(true)
             .pool_max_idle_per_host(32)

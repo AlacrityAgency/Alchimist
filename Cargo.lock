@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "cheetah-brokers"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "cheetah-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "cheetah-desktop"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "cheetah-brokers",
  "cheetah-core",
@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "cheetah-marketdata"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "cheetah-core",
  "chrono",
@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "cheetah-scheduler"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "cheetah-brokers",
  "cheetah-core",
@@ -501,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "cheetah-storage"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "cheetah-core",
  "chrono",
