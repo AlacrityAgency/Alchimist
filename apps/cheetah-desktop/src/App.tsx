@@ -62,7 +62,49 @@ type StaggerScope = "platforms" | "accounts";
 type VolumeStepMode = "disabled" | "increment" | "decrement";
 type StopAfterUnit = "orders" | "seconds";
 type StopOnAcceptMode = "none" | "per_account" | "all_accounts";
-type LogFilter = "all" | "success" | "failed";
+type LogFilter = "all" | "success" | "error" | "warning" | "info";
+type LogKind = "success" | "error" | "warning" | "info";
+type LogSortKey = "time" | "text" | "duration" | "kind";
+
+interface AppLogEntry {
+  id: string;
+  ts: number;
+  text: string;
+  duration_ms: number | null;
+  kind: LogKind;
+}
+
+interface LogRow extends AppLogEntry {
+  dry: boolean;
+}
+
+const LOG_KIND_LABEL: Record<LogKind, string> = {
+  success: "موفق",
+  error: "خطا",
+  warning: "هشدار",
+  info: "اطلاع",
+};
+const LOG_KIND_ORDER: Record<LogKind, number> = { error: 0, warning: 1, info: 2, success: 3 };
+const LOG_KIND_BADGE: Record<LogKind, "success" | "danger" | "warning" | "neutral"> = {
+  success: "success",
+  error: "danger",
+  warning: "warning",
+  info: "neutral",
+};
+const APP_LOG_LIMIT = 1000;
+
+function detectLogKind(msg: string): LogKind {
+  if (/خطا|ناموفق|نامعتبر|رد شد|یافت نشد|پذیرفته نشد|اشتباه|error|failed/i.test(msg)) return "error";
+  if (/لطفاً|لطفا|هشدار|کپچا|OTP|کد تایید|آفلاین|ابتدا|نمی‌تواند/.test(msg)) return "warning";
+  if (/موفق|متصل|ذخیره شد|ارسال شد|انجام شد|دریافت شد|لغو شد|ویرایش شد|بروزرسانی شد|فعال شد|تکمیل/.test(msg)) return "success";
+  return "info";
+}
+
+function formatLogTime(ts: number): string {
+  const d = new Date(ts);
+  const p = (n: number, l = 2) => String(n).padStart(l, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+}
 type ThemeMode = "light" | "dark";
 type ActiveOrderStatus = "open" | "partially_filled" | "filled" | "cancelled" | "rejected";
 
@@ -543,6 +585,13 @@ export default function App() {
   const [ntpOffsetMs, setNtpOffsetMs] = useState(0);
   const [ntpSynced, setNtpSynced] = useState(false);
   const [logFilter, setLogFilter] = useState<LogFilter>("all");
+  const [logSearch, setLogSearch] = useState("");
+  const [logSort, setLogSort] = useState<{ key: LogSortKey; dir: "asc" | "desc" }>({
+    key: "time",
+    dir: "desc",
+  });
+  const [appLogs, setAppLogs] = useState<AppLogEntry[]>([]);
+  const appLogSeqRef = useRef(0);
   const [panelsCollapsed, setPanelsCollapsed] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
@@ -615,7 +664,21 @@ export default function App() {
     onTargetDomain?: boolean;
   } | null>(null);
 
-  const notify = (msg: string) => {
+  const pushAppLog = (text: string, kind?: LogKind, durationMs?: number | null) => {
+    const clean = text.trim();
+    if (!clean) return;
+    const entry: AppLogEntry = {
+      id: `a-${Date.now()}-${++appLogSeqRef.current}`,
+      ts: Date.now(),
+      text: clean,
+      duration_ms: durationMs ?? null,
+      kind: kind ?? detectLogKind(clean),
+    };
+    setAppLogs((prev) => [entry, ...prev].slice(0, APP_LOG_LIMIT));
+  };
+
+  const notify = (msg: string, kind?: LogKind) => {
+    pushAppLog(msg, kind);
     setToast(msg);
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
@@ -634,11 +697,57 @@ export default function App() {
     return map;
   }, [brokers]);
 
-  const filteredLogs = useMemo(() => {
-    if (logFilter === "success") return orderLogs.filter((l) => l.success);
-    if (logFilter === "failed") return orderLogs.filter((l) => !l.success);
-    return orderLogs;
-  }, [orderLogs, logFilter]);
+  const filteredLogs = useMemo<LogRow[]>(() => {
+    const sideFa = (s: OrderSide) => (s === "buy" ? "خرید" : "فروش");
+    const rows: LogRow[] = [
+      ...orderLogs.map((l) => ({
+        id: `o-${l.id}`,
+        ts: Date.parse(l.timestamp) || 0,
+        text: `${l.account_title} (${brokerMap[l.broker]?.display_name_fa ?? l.broker}) — ${sideFa(
+          l.side
+        )} ${l.symbol_isin} · ${l.quantity.toLocaleString("fa-IR")} سهم @ ${l.price.toLocaleString(
+          "fa-IR"
+        )} — ${l.message}`,
+        duration_ms: l.latency_ms,
+        kind: (l.success ? "success" : "error") as LogKind,
+        dry: l.dry_run,
+      })),
+      ...appLogs.map((a) => ({ ...a, dry: false })),
+    ];
+    const q = logSearch.trim().toLowerCase();
+    const filtered = rows.filter(
+      (r) =>
+        (logFilter === "all" || r.kind === logFilter) &&
+        (!q || r.text.toLowerCase().includes(q))
+    );
+    const dir = logSort.dir === "asc" ? 1 : -1;
+    filtered.sort((a, b) => {
+      let c = 0;
+      switch (logSort.key) {
+        case "text":
+          c = a.text.localeCompare(b.text, "fa");
+          break;
+        case "duration":
+          c = (a.duration_ms ?? -1) - (b.duration_ms ?? -1);
+          break;
+        case "kind":
+          c = LOG_KIND_ORDER[a.kind] - LOG_KIND_ORDER[b.kind];
+          break;
+        default:
+          c = a.ts - b.ts;
+      }
+      return c !== 0 ? c * dir : (b.ts - a.ts);
+    });
+    return filtered;
+  }, [orderLogs, appLogs, logFilter, logSearch, logSort, brokerMap]);
+
+  const toggleLogSort = (key: LogSortKey) => {
+    setLogSort((prev) =>
+      prev.key === key
+        ? { key, dir: prev.dir === "asc" ? "desc" : "asc" }
+        : { key, dir: key === "time" || key === "duration" ? "desc" : "asc" }
+    );
+  };
 
   const filteredActiveOrders = useMemo(() => {
     if (ordersAccountFilter === "all") return activeOrders;
@@ -749,7 +858,7 @@ export default function App() {
 
   const loadAll = async () => {
     try {
-      const [b, a, cfgs, logs, syms, mStatus, profs, savedNtp, actOrders, sessMap] =
+      const [b, a, cfgs, logs, syms, mStatusInit, profs, savedNtp, actOrders, sessMap] =
         await Promise.all([
           invoke<BrokerMetadata[]>("list_brokers"),
           invoke<Account[]>("list_accounts"),
@@ -786,7 +895,16 @@ export default function App() {
       setOrderLogs(logs);
       setActiveOrders(actOrders);
       setSymbols(syms);
+      // Market status must be read after the symbol download finished (search_symbols awaits it);
+      // reading it in parallel showed a false "offline" badge on startup.
+      const mStatus = await invoke<MarketDataStatus>("get_market_status").catch(() => mStatusInit);
       setMarketStatus(mStatus);
+      pushAppLog(
+        mStatus.is_live
+          ? `اتصال به بازار: ${mStatus.total_symbols.toLocaleString("fa-IR")} نماد آنلاین از ${mStatus.source} دریافت شد`
+          : `داده بازار هنوز در حال دریافت است: ${mStatus.error ?? mStatus.source}`,
+        mStatus.is_live ? "success" : "warning"
+      );
       if (syms.length > 0 && !selectedSymbolRef.current) {
         const preferred =
           syms.find((s) => s.isin === "IRO1FOLD0001" || s.symbol === "فولاد") ?? syms[0];
@@ -820,8 +938,10 @@ export default function App() {
     }>("schedule-event", (ev) => {
       if (ev.payload.type === "started") {
         setAppStatusText("در صف انتظار زمان شروع...");
+        pushAppLog("زمان‌بند شروع به کار کرد — در انتظار زمان شروع", "info");
       } else if (ev.payload.type === "warmup_sent") {
         setAppStatusText("سفارش گرم‌کردن ارسال شد");
+        pushAppLog("سفارش گرم‌کردن ارسال شد", "info");
       } else if (ev.payload.type === "order_completed" && ev.payload.result) {
         setAppStatusText("در حال ارسال سفارش‌ها...");
         pendingLogsRef.current.push(ev.payload.result);
@@ -875,10 +995,14 @@ export default function App() {
   }, [symbolIsin, side, price, quantity]);
 
   useEffect(() => {
-    if (autoScroll && logContainerRef.current) {
-      logContainerRef.current.scrollTop = 0;
+    const el = logContainerRef.current;
+    if (!autoScroll || !el) return;
+    if (logSort.key === "time" && logSort.dir === "asc") {
+      el.scrollTop = el.scrollHeight;
+    } else {
+      el.scrollTop = 0;
     }
-  }, [orderLogs, autoScroll]);
+  }, [filteredLogs.length, autoScroll, logSort]);
 
   const currentOrder = (): OrderRequest => ({
     symbol_isin: symbolIsin.trim(),
@@ -1021,10 +1145,31 @@ export default function App() {
         targetIds = [saved.id];
       }
 
+      const loginStartedAt = performance.now();
       const res = await invoke<LoginAttemptResult[]>("batch_login", {
         accountIds: targetIds,
         manualCaptchas: manualCaptchas ?? null,
       });
+      const loginElapsed = Math.round(performance.now() - loginStartedAt);
+      for (const r of res) {
+        const brokerName = brokerMap[r.broker]?.display_name_fa ?? r.broker;
+        const kind: LogKind = r.success
+          ? "success"
+          : r.requires_captcha || r.requires_otp
+            ? "warning"
+            : "error";
+        const prefix = r.success
+          ? "ورود موفق"
+          : r.requires_captcha
+            ? "نیاز به کپچا"
+            : r.requires_otp
+              ? "نیاز به کد پیامکی"
+              : "خطای ورود";
+        const bp = r.success && r.buying_power > 0
+          ? ` — قدرت خرید: ${r.buying_power.toLocaleString("fa-IR")} ریال`
+          : "";
+        pushAppLog(`${prefix}: ${r.account_title} (${brokerName}) — ${r.message}${bp}`, kind, loginElapsed);
+      }
 
       const needCaptcha = res.find((r) => r.requires_captcha);
       if (needCaptcha) {
@@ -1174,10 +1319,12 @@ export default function App() {
         });
       } else {
         setOtpError(res.message);
+        pushAppLog(`کد تایید ${otpModal.accountTitle}: ${res.message}`, "warning");
       }
     } catch (e) {
       const raw = String(e);
       setOtpError(raw);
+      pushAppLog(`خطای کد تایید ${otpModal.accountTitle}: ${raw}`, "error");
       setLoginDiagnostic(
         parseLoginDiagnostic(
           raw,
@@ -1624,13 +1771,21 @@ export default function App() {
   const handleClearLogs = async () => {
     await invoke("clear_order_logs");
     setOrderLogs([]);
-    notify("جدول لاگ پاک شد");
+    setAppLogs([]);
+    setToast("جدول لاگ پاک شد");
   };
 
   const handleExportLogs = () => {
-    const text = JSON.stringify(orderLogs, null, 2);
-    navigator.clipboard?.writeText(text);
-    notify("لاگ سفارش‌ها در کلیپ‌بورد کپی شد");
+    const header = "زمان\tمتن\tمدت (ms)\tنوع پیام";
+    const lines = filteredLogs.map(
+      (r) =>
+        `${new Date(r.ts).toLocaleDateString("fa-IR")} ${formatLogTime(r.ts)}\t${r.text.replace(
+          /\s+/g,
+          " "
+        )}\t${r.duration_ms ?? ""}\t${LOG_KIND_LABEL[r.kind]}`
+    );
+    navigator.clipboard?.writeText([header, ...lines].join("\n"));
+    setToast(`${filteredLogs.length.toLocaleString("fa-IR")} ردیف لاگ در کلیپ‌بورد کپی شد`);
   };
 
   const setTimeToNow = (setter: (v: string) => void, addMs = 0) => {
@@ -2056,7 +2211,9 @@ export default function App() {
       </header>
 
       {/* MAIN COCKPIT BODY */}
-      <main className="flex flex-1 flex-col gap-2.5 overflow-y-auto overflow-x-hidden p-2.5">
+      <main className="flex flex-1 min-h-0 flex-col gap-2.5 overflow-hidden p-2.5">
+        {/* Upper area (order + schedule panels + action bar) scrolls on its own so the log below stays visible */}
+        <div className="flex min-h-0 shrink flex-col gap-2.5 overflow-y-auto overflow-x-hidden">
         {/* ROW 2: Dual Panels */}
         <div
           className={cn(
@@ -2754,11 +2911,12 @@ export default function App() {
             </Button>
           </div>
         </div>
+        </div>
 
         {/* ROW 4: Bottom Live Log Panel */}
         <section
           style={{ boxShadow: "var(--shadow-card)" }}
-          className="flex flex-1 min-h-[240px] rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden"
+          className="flex flex-1 basis-0 min-h-[230px] rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden"
         >
           <div className="flex w-10 shrink-0 flex-col items-center gap-1.5 border-l border-[var(--border-soft)] bg-[var(--surface-alt)] py-2">
             <Button
@@ -2799,46 +2957,98 @@ export default function App() {
             </Button>
           </div>
 
-          <div ref={logContainerRef} className="flex-1 overflow-auto">
+          <div className="flex flex-1 min-w-0 flex-col">
+            <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border-soft)] bg-[var(--surface)] px-2 py-1.5">
+              <div className="relative w-56">
+                <Search size={12} className="absolute right-2 top-2 text-[var(--fg-subtle)]" />
+                <Input
+                  value={logSearch}
+                  onChange={(e) => setLogSearch(e.target.value)}
+                  placeholder="جستجو در متن لاگ..."
+                  className="h-7 pr-7 text-[11px]"
+                  aria-label="جستجو در متن لاگ"
+                />
+              </div>
+              <Select
+                value={logFilter}
+                onChange={(e) => setLogFilter(e.target.value as LogFilter)}
+                className="h-7 w-36 text-[11px]"
+                aria-label="فیلتر نوع پیام"
+              >
+                <option value="all">نوع پیام (همه)</option>
+                <option value="success">موفق</option>
+                <option value="error">خطا</option>
+                <option value="warning">هشدار</option>
+                <option value="info">اطلاع</option>
+              </Select>
+              <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
+                {filteredLogs.length.toLocaleString("fa-IR")} رویداد
+              </span>
+              <span className="mr-auto text-[10px] text-[var(--fg-subtle)]">
+                برای مرتب‌سازی روی عنوان هر ستون کلیک کنید
+              </span>
+            </div>
+            <div ref={logContainerRef} className="min-h-0 flex-1 overflow-auto">
             <table className="w-full text-xs">
               <thead className="sticky top-0 bg-[var(--surface-alt)] text-[var(--fg-muted)] z-10">
                 <tr className="border-b border-[var(--border)]">
-                  <th className="w-28 p-2 text-right font-medium">زمان</th>
-                  <th className="p-2 text-right font-medium">متن</th>
-                  <th className="w-24 p-2 text-right font-medium">مدت</th>
-                  <th className="w-32 p-1.5 text-right font-medium">
-                    <Select
-                      value={logFilter}
-                      onChange={(e) => setLogFilter(e.target.value as LogFilter)}
-                      className="h-6 text-[11px]"
-                      aria-label="فیلتر نوع پیام"
-                    >
-                      <option value="all">نوع پیام (همه)</option>
-                      <option value="success">موفق</option>
-                      <option value="failed">خطا / ناموفق</option>
-                    </Select>
-                  </th>
+                  {(
+                    [
+                      { key: "time", label: "زمان", cls: "w-32" },
+                      { key: "text", label: "متن", cls: "" },
+                      { key: "duration", label: "مدت", cls: "w-24" },
+                      { key: "kind", label: "نوع پیام", cls: "w-28" },
+                    ] as { key: LogSortKey; label: string; cls: string }[]
+                  ).map((col) => {
+                    const active = logSort.key === col.key;
+                    return (
+                      <th
+                        key={col.key}
+                        className={cn("p-0 text-right font-medium", col.cls)}
+                        aria-sort={active ? (logSort.dir === "asc" ? "ascending" : "descending") : "none"}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => toggleLogSort(col.key)}
+                          className={cn(
+                            "flex w-full items-center gap-1 px-2 py-2 cursor-pointer hover:text-[var(--fg)]",
+                            active && "text-[var(--fg)] font-semibold"
+                          )}
+                          title={`مرتب‌سازی بر اساس ${col.label}`}
+                        >
+                          {col.label}
+                          {active ? (
+                            logSort.dir === "asc" ? (
+                              <ArrowUp size={11} className="text-[var(--accent-fg)]" />
+                            ) : (
+                              <ArrowDown size={11} className="text-[var(--accent-fg)]" />
+                            )
+                          ) : (
+                            <span className="text-[10px] opacity-40">↕</span>
+                          )}
+                        </button>
+                      </th>
+                    );
+                  })}
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-soft)]">
                 {filteredLogs.map((log) => (
                   <tr key={log.id} className="hover:bg-[var(--surface-hover)]">
-                    <td className="p-2 font-mono text-[var(--fg-muted)] tabular-nums" dir="ltr">
-                      {new Date(log.timestamp).toLocaleTimeString("fa-IR")}
+                    <td
+                      className="p-2 font-mono text-[var(--fg-muted)] tabular-nums whitespace-nowrap"
+                      dir="ltr"
+                      title={new Date(log.ts).toLocaleString("fa-IR")}
+                    >
+                      {formatLogTime(log.ts)}
                     </td>
-                    <td className="p-2 text-[var(--fg)]">
-                      <span className="font-semibold">{log.account_title}</span>{" "}
-                      <span className="text-[var(--fg-muted)]">
-                        ({brokerMap[log.broker]?.display_name_fa ?? log.broker})
-                      </span>{" "}
-                      — {log.message}
-                    </td>
-                    <td className="p-2 font-mono tabular-nums text-[var(--alchemy-fg)]">
-                      {log.latency_ms} ms
+                    <td className="p-2 text-[var(--fg)] break-words">{log.text}</td>
+                    <td className="p-2 font-mono tabular-nums text-[var(--alchemy-fg)] whitespace-nowrap">
+                      {log.duration_ms !== null ? `${log.duration_ms} ms` : "—"}
                     </td>
                     <td className="p-2">
-                      <Badge variant={log.success ? "success" : "danger"}>
-                        {log.success ? (log.dry_run ? "شبیه‌ساز موفق" : "موفق") : "خطا"}
+                      <Badge variant={LOG_KIND_BADGE[log.kind]}>
+                        {log.dry && log.kind === "success" ? "شبیه‌ساز موفق" : LOG_KIND_LABEL[log.kind]}
                       </Badge>
                     </td>
                   </tr>
@@ -2847,12 +3057,15 @@ export default function App() {
                   <tr>
                     <td colSpan={4} className="p-8 text-center text-[var(--fg-subtle)]">
                       <Activity size={16} className="mx-auto mb-1 opacity-60" />
-                      رویدادی ثبت نشده است. با دکمه «ارسال یکبار سفارشات» یا «اعمال زمان‌بندی» تست کنید.
+                      {logSearch || logFilter !== "all"
+                        ? "رویدادی با این فیلتر پیدا نشد."
+                        : "هنوز رویدادی ثبت نشده است. ورود، ارسال سفارش و پیام‌های برنامه اینجا نمایش داده می‌شوند."}
                     </td>
                   </tr>
                 )}
               </tbody>
             </table>
+            </div>
           </div>
         </section>
       </main>
@@ -2891,7 +3104,7 @@ export default function App() {
 
         <div className="flex items-center gap-2">
           <span className="text-[var(--fg-muted)]">نسخه:</span>
-          <Badge variant="alchemy">0.6.6</Badge>
+          <Badge variant="alchemy">0.6.7</Badge>
         </div>
       </footer>
 
