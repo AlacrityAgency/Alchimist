@@ -346,6 +346,43 @@ fn detect_otp_input_name(html: &str) -> Option<String> {
 }
 
 fn extract_html_error_fa(html: &str) -> Option<String> {
+    static ALERT_ITEM_RE: OnceLock<Regex> = OnceLock::new();
+    let alert_item_re = ALERT_ITEM_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<[^>]+id\s*=\s*["']alert-item["'][^>]*>(.*?)</"#).unwrap()
+    });
+    if let Some(cap) = alert_item_re.captures(html) {
+        if let Some(inner) = cap.get(1) {
+            let cleaned = html_unescape(&HttpBrokerAdapter::strip_html_tags(inner.as_str()));
+            let trimmed = cleaned.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    static ALERT_SCRIPT_RE: OnceLock<Regex> = OnceLock::new();
+    let alert_script_re = ALERT_SCRIPT_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?is)alert-item['"]?\)?\s*(?:\.text|\.html|\.innerText|\.innerHTML)\s*(?:\(\s*|=\s*)["'`]([^"'`]{2,300})["'`]"#,
+        )
+        .unwrap()
+    });
+    static SHOW_ALERT_RE: OnceLock<Regex> = OnceLock::new();
+    let show_alert_re = SHOW_ALERT_RE.get_or_init(|| {
+        Regex::new(r#"(?is)showAlert\(\s*["'`]([^"'`]{2,300})["'`]"#).unwrap()
+    });
+    for re in [alert_script_re, show_alert_re] {
+        if let Some(cap) = re.captures(html) {
+            if let Some(msg) = cap.get(1) {
+                let cleaned = html_unescape(msg.as_str());
+                let trimmed = cleaned.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+
     static ERR_BLOCK_RE: OnceLock<Regex> = OnceLock::new();
     let err_re = ERR_BLOCK_RE.get_or_init(|| {
         Regex::new(
@@ -371,6 +408,47 @@ fn extract_html_error_fa(html: &str) -> Option<String> {
         return Some(msgs.join(" — "));
     }
     None
+}
+
+fn save_login_debug_html(
+    kind: BrokerKind,
+    label: &str,
+    url: &str,
+    status: u16,
+    html: &str,
+) -> Option<String> {
+    static RV_INPUT_RE: OnceLock<Regex> = OnceLock::new();
+    static VAL_ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    let rv_input_re = RV_INPUT_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<input\b[^>]*__RequestVerificationToken[^>]*>"#).unwrap()
+    });
+    let val_attr_re =
+        VAL_ATTR_RE.get_or_init(|| Regex::new(r#"(?is)\bvalue\s*=\s*(?:"[^"]*"|'[^']*')"#).unwrap());
+
+    let safe_label: String = label
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let base_dir = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("CheetahRust")
+        .join("logs");
+    std::fs::create_dir_all(&base_dir).ok()?;
+
+    let redacted = rv_input_re.replace_all(html, |caps: &regex::Captures| {
+        let tag = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+        val_attr_re.replace(tag, r#"value="[REDACTED]""#).into_owned()
+    });
+    let header = format!(
+        "<!-- ts={} | url={} | status={} -->\n",
+        Utc::now().to_rfc3339(),
+        url,
+        status
+    );
+    let file_path = base_dir.join(format!("{}_{}.html", kind.id(), safe_label));
+    std::fs::write(&file_path, format!("{header}{redacted}")).ok()?;
+    Some(file_path.to_string_lossy().into_owned())
 }
 
 /// Deterministic queue/orderbook row estimation for dry-run testing.
@@ -773,7 +851,7 @@ pub struct HttpBrokerAdapter {
 impl HttpBrokerAdapter {
     pub fn new(config: BrokerEndpointConfig) -> Self {
         let timeout = Duration::from_millis(config.timeout_ms.max(1000));
-        let ua = "Alchimist/0.6.3 (Clean-Room Desktop Client)";
+        let ua = "Alchimist/0.6.4 (Clean-Room Desktop Client)";
         let client = Client::builder()
             .tcp_nodelay(true)
             .pool_max_idle_per_host(32)
@@ -2389,10 +2467,26 @@ impl HttpBrokerAdapter {
             }
 
             let err_msg = extract_html_error_fa(&html).unwrap_or_else(|| {
-                format!(
-                    "ورود به مفید تکمیل نشد (هدایت به {landed_url}) — {}",
-                    Self::clean_excerpt(&html, 140)
-                )
+                let debug_path =
+                    save_login_debug_html(self.kind, "login_response", &landed_url, 200, &html);
+                let has_password_form = html.contains(r#"name="Password""#)
+                    || html.contains(r#"name='Password'"#);
+                if has_password_form {
+                    match debug_path {
+                        Some(path) => format!(
+                            "سرور مفید دوباره صفحه ورود را برگرداند (بدون پیام خطای مشخص). لطفاً همین نام کاربری و رمز را مستقیماً در سایت d.easytrader.ir امتحان کنید؛ اگر آن‌جا هم وارد نشد رمز اشتباه است. فایل عیب‌یابی: {path}"
+                        ),
+                        None => "سرور مفید دوباره صفحه ورود را برگرداند (بدون پیام خطای مشخص). لطفاً همین نام کاربری و رمز را مستقیماً در سایت d.easytrader.ir امتحان کنید؛ اگر آن‌جا هم وارد نشد رمز اشتباه است.".into(),
+                    }
+                } else {
+                    let path_note = debug_path
+                        .map(|p| format!(" (فایل عیب‌یابی: {p})"))
+                        .unwrap_or_default();
+                    format!(
+                        "ورود به مفید تکمیل نشد{path_note} — {}",
+                        Self::clean_excerpt(&html, 140)
+                    )
+                }
             });
             return Err(BrokerError::AuthFailed(err_msg));
         }
@@ -2474,9 +2568,28 @@ impl HttpBrokerAdapter {
         }
 
         let err_msg = extract_html_error_fa(&body).unwrap_or_else(|| {
-            format!(
-                "نام کاربری یا کلمه عبور کارگزاری مفید پذیرفته نشد ({form_action})"
-            )
+            let debug_path = save_login_debug_html(
+                self.kind,
+                "login_response",
+                &form_action,
+                status.as_u16(),
+                &body,
+            );
+            let has_password_form =
+                body.contains(r#"name="Password""#) || body.contains(r#"name='Password'"#);
+            if has_password_form {
+                match debug_path {
+                    Some(path) => format!(
+                        "سرور مفید دوباره صفحه ورود را برگرداند (بدون پیام خطای مشخص). لطفاً همین نام کاربری و رمز را مستقیماً در سایت d.easytrader.ir امتحان کنید؛ اگر آن‌جا هم وارد نشد رمز اشتباه است. فایل عیب‌یابی: {path}"
+                    ),
+                    None => "سرور مفید دوباره صفحه ورود را برگرداند (بدون پیام خطای مشخص). لطفاً همین نام کاربری و رمز را مستقیماً در سایت d.easytrader.ir امتحان کنید؛ اگر آن‌جا هم وارد نشد رمز اشتباه است.".into(),
+                }
+            } else {
+                let path_note = debug_path
+                    .map(|p| format!(" — فایل عیب‌یابی: {p}"))
+                    .unwrap_or_default();
+                format!("نام کاربری یا کلمه عبور کارگزاری مفید پذیرفته نشد{path_note}")
+            }
         });
         Err(BrokerError::AuthFailed(err_msg))
     }
@@ -6580,6 +6693,96 @@ mod tests {
             seen_ref.read().unwrap().as_deref(),
             Some("https://d.easytrader.ir/")
         );
+
+        handle.abort();
+    }
+
+    #[test]
+    fn extract_html_error_fa_reads_mofid_alert_item_span_and_script() {
+        let span_html = r#"<div id="alert" style="display:none;"><span id="alert-item">نام کاربری یا کلمه عبور اشتباه است</span></div>"#;
+        assert_eq!(
+            extract_html_error_fa(span_html).as_deref(),
+            Some("نام کاربری یا کلمه عبور اشتباه است")
+        );
+
+        let script_html = r#"<div id="alert"><span id="alert-item"></span></div><script>$('#alert-item').text('حساب کاربری شما مسدود شده است');</script>"#;
+        assert_eq!(
+            extract_html_error_fa(script_html).as_deref(),
+            Some("حساب کاربری شما مسدود شده است")
+        );
+
+        let debug_sample = r#"<form><input name="__RequestVerificationToken" type="hidden" value="secret-rv-999" /></form>"#;
+        let written_path = save_login_debug_html(
+            BrokerKind::MofidEasyTrader,
+            "unit_test_redact",
+            "https://login.emofid.com/Login",
+            200,
+            debug_sample,
+        )
+        .unwrap();
+        let saved = std::fs::read_to_string(&written_path).unwrap();
+        assert!(!saved.contains("secret-rv-999"));
+        assert!(saved.contains("[REDACTED]"));
+        let _ = std::fs::remove_file(&written_path);
+    }
+
+    #[tokio::test]
+    async fn mofid_oidc_login_surfaces_alert_item_error() {
+        let (base_url, handle) = spawn_mock_server(move |req| {
+            let path_only = req.path.split('?').next().unwrap_or("");
+            match (req.method.as_str(), path_only) {
+                ("GET", "/connect/authorize") => MockHttpResp::html(302, "")
+                    .with_header("Location", "/Login?ReturnUrl=%2Fconnect%2Fauthorize%2Fcallback")
+                    .with_header("Set-Cookie", "idsrv.xsrf=xs1; Path=/; HttpOnly"),
+                ("GET", "/Login") => MockHttpResp::html(
+                    200,
+                    r#"<!doctype html><html><body>
+                        <div id="alert" style="display:none;"><span id="alert-item"></span></div>
+                        <form method="post" action="/Login">
+                            <input name="Username" type="text" />
+                            <input name="Password" type="password" />
+                            <input name="__RequestVerificationToken" type="hidden" value="rv-1" />
+                        </form></body></html>"#,
+                )
+                .with_header("Set-Cookie", ".AspNetCore.Antiforgery=af1; Path=/; HttpOnly"),
+                ("POST", "/Login") => MockHttpResp::html(
+                    200,
+                    r#"<!doctype html><html><body>
+                        <div id="alert" style="display:flex;"><span id="alert-item">کلمه عبور نامعتبر است</span></div>
+                        <form method="post" action="/Login">
+                            <input name="Username" type="text" />
+                            <input name="Password" type="password" />
+                            <input name="__RequestVerificationToken" type="hidden" value="rv-2" />
+                        </form></body></html>"#,
+                ),
+                _ => MockHttpResp::text(404, "not found"),
+            }
+        })
+        .await;
+
+        let mut cfg = BrokerEndpointConfig::default_for(BrokerKind::MofidEasyTrader);
+        cfg.dry_run = false;
+        cfg.web_login_url = Some(base_url.clone());
+        cfg.api_base_url = Some(base_url);
+        let adapter = HttpBrokerAdapter::new(cfg);
+        let acc = Account::new(
+            "مفید".into(),
+            "سهام".into(),
+            BrokerKind::MofidEasyTrader,
+            "3430259592".into(),
+            "wrong".into(),
+        );
+
+        let err = adapter.login(&acc, None).await.unwrap_err();
+        match err {
+            BrokerError::AuthFailed(msg) => {
+                assert!(
+                    msg.contains("کلمه عبور نامعتبر است"),
+                    "expected Mofid alert-item Persian message in: {msg}"
+                );
+            }
+            other => panic!("expected AuthFailed, got {other:?}"),
+        }
 
         handle.abort();
     }
