@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const CHALLENGE_TTL: Duration = Duration::from_secs(300);
+const AGAH_CLIENT_KEY: &str = "634e0572-a4a3-4fd6-b033-82211dba74f1";
+const BROWSER_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Debug, Serialize)]
 struct GenericLoginPayload<'a> {
@@ -346,6 +349,30 @@ fn detect_otp_input_name(html: &str) -> Option<String> {
 }
 
 fn extract_html_error_fa(html: &str) -> Option<String> {
+    if html.contains("<title>WAF</title>") || html.contains("<title>waf</title>") {
+        static WAF_TITLE_RE: OnceLock<Regex> = OnceLock::new();
+        static WAF_SUP_RE: OnceLock<Regex> = OnceLock::new();
+        let wt_re = WAF_TITLE_RE
+            .get_or_init(|| Regex::new(r#"(?is)<h1[^>]*class\s*=\s*["'][^"']*title[^"']*["'][^>]*>(.*?)</h1>"#).unwrap());
+        let ws_re = WAF_SUP_RE
+            .get_or_init(|| Regex::new(r#"(?is)<div[^>]*class\s*=\s*["'][^"']*support[^"']*["'][^>]*>(.*?)</div>"#).unwrap());
+        let title = wt_re
+            .captures(html)
+            .and_then(|c| c.get(1))
+            .map(|m| html_unescape(&HttpBrokerAdapter::strip_html_tags(m.as_str())).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "درخواست توسط فایروال (WAF) رد شد".to_string());
+        let sup = ws_re
+            .captures(html)
+            .and_then(|c| c.get(1))
+            .map(|m| html_unescape(&HttpBrokerAdapter::strip_html_tags(m.as_str())).trim().to_string())
+            .filter(|s| !s.is_empty());
+        return Some(match sup {
+            Some(id) => format!("فایروال کارگزاری (WAF): {title} (کد پیگیری: {id})"),
+            None => format!("فایروال کارگزاری (WAF): {title}"),
+        });
+    }
+
     static ALERT_ITEM_RE: OnceLock<Regex> = OnceLock::new();
     let alert_item_re = ALERT_ITEM_RE.get_or_init(|| {
         Regex::new(r#"(?is)<[^>]+id\s*=\s*["']alert-item["'][^>]*>(.*?)</"#).unwrap()
@@ -720,6 +747,9 @@ pub fn parse_buying_power_value(v: &Value) -> Option<i64> {
         "realPower",
         "purchasePower",
         "PurchasePower",
+        "buyPowerT2",
+        "buyPowerT1",
+        "buyPowerT0",
         "tradableBalanceT1",
         "tradableBalanceT2",
         "lastBalance",
@@ -846,12 +876,13 @@ pub struct HttpBrokerAdapter {
     client: Client,
     no_redirect_client: Client,
     pending_challenges: RwLock<HashMap<String, PendingLoginChallenge>>,
+    agah_auth_meta: RwLock<HashMap<String, (String, Option<String>)>>,
 }
 
 impl HttpBrokerAdapter {
     pub fn new(config: BrokerEndpointConfig) -> Self {
         let timeout = Duration::from_millis(config.timeout_ms.max(1000));
-        let ua = "Alchimist/0.6.4 (Clean-Room Desktop Client)";
+        let ua = BROWSER_USER_AGENT;
         let client = Client::builder()
             .tcp_nodelay(true)
             .pool_max_idle_per_host(32)
@@ -873,6 +904,7 @@ impl HttpBrokerAdapter {
             client,
             no_redirect_client,
             pending_challenges: RwLock::new(HashMap::new()),
+            agah_auth_meta: RwLock::new(HashMap::new()),
         }
     }
 
@@ -1306,13 +1338,26 @@ impl HttpBrokerAdapter {
 
         if cfg.protocol == BrokerProtocol::TadbirOnlinePlus {
             req = req.header("X-Requested-With", "XMLHttpRequest");
+        } else if cfg.protocol == BrokerProtocol::MofidEasyTrader {
+            req = req
+                .header("Accept", "application/json, text/plain, */*")
+                .header("Accept-language", "fa");
         }
 
-        let base_cookie = session
-            .cookie_header
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| cfg.cookie_header.as_deref().filter(|s| !s.trim().is_empty()));
+        let active_token = session.token.trim();
+        let has_live_bearer = !active_token.is_empty() && !active_token.starts_with("dry-token-");
+
+        // Mofid EasyTrader's api-mts.orbis.easytrader.ir uses pure Bearer JWT without withCredentials;
+        // forwarding login.emofid.com's SSO/F5 cookies across domains triggers F5 WAF 403.
+        let base_cookie = if cfg.protocol == BrokerProtocol::MofidEasyTrader && has_live_bearer {
+            cfg.cookie_header.as_deref().filter(|s| !s.trim().is_empty())
+        } else {
+            session
+                .cookie_header
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| cfg.cookie_header.as_deref().filter(|s| !s.trim().is_empty()))
+        };
 
         let custom_auth = cfg
             .custom_auth_header
@@ -1331,6 +1376,19 @@ impl HttpBrokerAdapter {
 
         let active_token = session.token.trim();
         if !active_token.is_empty() && !active_token.starts_with("dry-token-") {
+            if cfg.protocol == BrokerProtocol::AgahAsa {
+                if let Some((oidc_tok, user_id)) = self
+                    .agah_auth_meta
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(active_token).cloned())
+                {
+                    req = req.header("Authorizationoidc", format!("Bearer {oidc_tok}"));
+                    if let Some(uid) = user_id {
+                        req = req.header("UserIdentifier", uid);
+                    }
+                }
+            }
             return Self::attach_token_header(req, cfg.protocol, active_token, false);
         }
 
@@ -1812,6 +1870,11 @@ impl HttpBrokerAdapter {
             let mut req = self
                 .no_redirect_client
                 .get(&current)
+                .header(
+                    "Accept",
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )
+                .header("Accept-Language", "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7")
                 .header("Referer", format!("{authority}/"));
             if let Some(c) = Self::format_cookie_header(cookies) {
                 req = req.header("Cookie", c);
@@ -1940,9 +2003,11 @@ impl HttpBrokerAdapter {
         let mut req = self
             .client
             .post(&exchange_url)
+            .header("Accept", "application/json")
             .header("Origin", &origin_base)
             .header("Referer", format!("{origin_base}/"))
-            .json(&json!({ "token": oidc_access_token }));
+            .header("Authorizationoidc", format!("Bearer {oidc_access_token}"))
+            .json(&json!({ "clientKey": AGAH_CLIENT_KEY }));
         if let Some(c) = cookie_header.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.header("Cookie", c);
         }
@@ -1986,10 +2051,11 @@ impl HttpBrokerAdapter {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         if let Some(err_code) = val.get("errorCode") {
-            let is_two_factor = err_code
-                .as_str()
-                .map(|s| s.eq_ignore_ascii_case("TwoFactorLogin"))
-                .unwrap_or(false);
+            let is_two_factor = err_code.as_i64() == Some(3007)
+                || err_code
+                    .as_str()
+                    .map(|s| s.eq_ignore_ascii_case("TwoFactorLogin"))
+                    .unwrap_or(false);
             if is_two_factor {
                 return Err(BrokerError::OtpRequired {
                     contact_point: "otp".into(),
@@ -1999,7 +2065,7 @@ impl HttpBrokerAdapter {
                     }),
                 });
             }
-            let is_none = err_code.as_i64() == Some(0)
+            let is_none = matches!(err_code.as_i64(), Some(-1) | Some(0))
                 || err_code
                     .as_str()
                     .map(|s| s.eq_ignore_ascii_case("None") || s.is_empty())
@@ -2030,6 +2096,18 @@ impl HttpBrokerAdapter {
                     )
                 }))
             })?;
+        let user_identifier = data
+            .get("userIdentifier")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Ok(mut guard) = self.agah_auth_meta.write() {
+            guard.insert(
+                oms_token.clone(),
+                (oidc_access_token.to_string(), user_identifier),
+            );
+        }
         let bourse_code = data
             .get("bourseCode")
             .and_then(|v| v.as_str())
@@ -2145,6 +2223,68 @@ impl HttpBrokerAdapter {
         Ok((Self::strip_data_uri_prefix(img), cid.to_string()))
     }
 
+    fn extract_jwt_str_claim(token: &str, claim: &str) -> Option<String> {
+        let payload_b64 = token.split('.').nth(1)?;
+        let bytes = B64_URL.decode(payload_b64).ok()?;
+        let val: Value = serde_json::from_slice(&bytes).ok()?;
+        val.get(claim)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    async fn activate_mofid_oidc_session(
+        &self,
+        account: &Account,
+        cfg: &BrokerEndpointConfig,
+        mut session: SessionState,
+    ) -> SessionState {
+        if session.bourse_code.is_none() {
+            session.bourse_code = account
+                .bourse_code
+                .clone()
+                .or_else(|| Self::extract_jwt_str_claim(&session.token, "customer_isin"));
+        }
+        if let Ok(api_base) = Self::effective_api_base(cfg) {
+            let same_login_url = Self::join_url(&api_base, "/easy/api/account/same-login");
+            let payload = json!({
+                "uuid": Uuid::new_v4().to_string(),
+                "appBuildNo": "63233",
+                "width": 1920,
+                "height": 1080,
+                "devicePlatform": "Desktop",
+                "platformInfo": BROWSER_USER_AGENT
+            });
+            let _ = self
+                .apply_auth(self.client.post(&same_login_url), cfg, &session)
+                .json(&payload)
+                .send()
+                .await;
+        }
+        session
+    }
+
+    async fn finalize_mofid_oidc_session(
+        &self,
+        account: &Account,
+        cfg: &BrokerEndpointConfig,
+        token: String,
+        cookies: &[(String, String)],
+    ) -> SessionState {
+        let session = SessionState {
+            account_id: account.id.clone(),
+            broker: self.kind,
+            token,
+            cookie_header: Self::format_cookie_header(cookies),
+            buying_power: account.buying_power,
+            bourse_code: account.bourse_code.clone(),
+            logged_in_at: Utc::now(),
+            dry_run: false,
+        };
+        self.activate_mofid_oidc_session(account, cfg, session).await
+    }
+
     async fn login_mofid_oidc(
         &self,
         account: &Account,
@@ -2233,16 +2373,9 @@ impl HttpBrokerAdapter {
                         )
                         .await?;
                     self.clear_pending_challenge(&account.id);
-                    return Ok(SessionState {
-                        account_id: account.id.clone(),
-                        broker: self.kind,
-                        token,
-                        cookie_header: Self::format_cookie_header(&cookies),
-                        buying_power: account.buying_power,
-                        bourse_code: account.bourse_code.clone(),
-                        logged_in_at: Utc::now(),
-                        dry_run: false,
-                    });
+                    return Ok(self
+                        .finalize_mofid_oidc_session(account, cfg, token, &cookies)
+                        .await);
                 }
 
                 let html = html_opt.unwrap_or_default();
@@ -2250,9 +2383,10 @@ impl HttpBrokerAdapter {
                 let action_url = resolve_relative_url(&login_page_url, &raw_action);
                 let rv_token =
                     extract_html_input_value(&html, "__RequestVerificationToken").unwrap_or_default();
-                let ret_url = extract_html_input_value(&html, "ReturnUrl")
-                    .or_else(|| extract_query_param(&login_page_url, "ReturnUrl"))
-                    .unwrap_or_default();
+                // Only send ReturnUrl in POST body if <form> actually contains an <input name="ReturnUrl">.
+                // Mofid puts ReturnUrl solely in the form action query string, and F5 WAF rejects
+                // an unwhitelisted duplicate ReturnUrl parameter in the form body.
+                let ret_url = extract_html_input_value(&html, "ReturnUrl").unwrap_or_default();
 
                 let mut detected_cap_field = None;
                 if let Some((img_src, field_name)) = detect_captcha_img_in_html(&html) {
@@ -2312,8 +2446,13 @@ impl HttpBrokerAdapter {
         let mut req = self
             .no_redirect_client
             .post(&form_action)
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header("Accept-Language", "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7")
             .header("Origin", &authority)
-            .header("Referer", format!("{authority}/Login"))
+            .header("Referer", &form_action)
             .form(&form);
         if let Some(c) = Self::format_cookie_header(&cookies) {
             req = req.header("Cookie", c);
@@ -2352,16 +2491,9 @@ impl HttpBrokerAdapter {
                     )
                     .await?;
                 self.clear_pending_challenge(&account.id);
-                return Ok(SessionState {
-                    account_id: account.id.clone(),
-                    broker: self.kind,
-                    token,
-                    cookie_header: Self::format_cookie_header(&cookies),
-                    buying_power: account.buying_power,
-                    bourse_code: account.bourse_code.clone(),
-                    logged_in_at: Utc::now(),
-                    dry_run: false,
-                });
+                return Ok(self
+                    .finalize_mofid_oidc_session(account, cfg, token, &cookies)
+                    .await);
             }
 
             let (landed_url, html_opt, code_opt) = self
@@ -2379,16 +2511,9 @@ impl HttpBrokerAdapter {
                     )
                     .await?;
                 self.clear_pending_challenge(&account.id);
-                return Ok(SessionState {
-                    account_id: account.id.clone(),
-                    broker: self.kind,
-                    token,
-                    cookie_header: Self::format_cookie_header(&cookies),
-                    buying_power: account.buying_power,
-                    bourse_code: account.bourse_code.clone(),
-                    logged_in_at: Utc::now(),
-                    dry_run: false,
-                });
+                return Ok(self
+                    .finalize_mofid_oidc_session(account, cfg, token, &cookies)
+                    .await);
             }
 
             let html = html_opt.unwrap_or_default();
@@ -2739,6 +2864,7 @@ impl HttpBrokerAdapter {
         };
 
         let form = [
+            ("Mobile", ""),
             ("Username", account.username.as_str()),
             ("Password", account.password.as_str()),
             ("Captcha", cap.as_str()),
@@ -2752,6 +2878,11 @@ impl HttpBrokerAdapter {
         let mut req = self
             .no_redirect_client
             .post(&form_action)
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header("Accept-Language", "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7")
             .header("Origin", &authority)
             .header("Referer", format!("{authority}/Account/Login"))
             .form(&form);
@@ -3066,16 +3197,9 @@ impl HttpBrokerAdapter {
                         )
                         .await?;
                     self.clear_pending_challenge(&account.id);
-                    return Ok(SessionState {
-                        account_id: account.id.clone(),
-                        broker: self.kind,
-                        token,
-                        cookie_header: Self::format_cookie_header(&cookies),
-                        buying_power: account.buying_power,
-                        bourse_code: account.bourse_code.clone(),
-                        logged_in_at: Utc::now(),
-                        dry_run: false,
-                    });
+                    return Ok(self
+                        .finalize_mofid_oidc_session(account, cfg, token, &cookies)
+                        .await);
                 }
             }
 
@@ -4043,21 +4167,23 @@ impl BrokerAdapter for HttpBrokerAdapter {
                 cookies,
                 ..
             } => {
-                self.submit_oidc_form_otp(
-                    account,
-                    "مفید",
-                    "easy_pkce",
-                    authority,
-                    redirect_uri,
-                    code_verifier,
-                    otp_action.unwrap_or(form_action),
-                    otp_field.unwrap_or_else(|| "Code".into()),
-                    verification_token,
-                    return_url,
-                    otp_trimmed,
-                    cookies,
-                )
-                .await
+                let session = self
+                    .submit_oidc_form_otp(
+                        account,
+                        "مفید",
+                        "easy_pkce",
+                        authority,
+                        redirect_uri,
+                        code_verifier,
+                        otp_action.unwrap_or(form_action),
+                        otp_field.unwrap_or_else(|| "Code".into()),
+                        verification_token,
+                        return_url,
+                        otp_trimmed,
+                        cookies,
+                    )
+                    .await?;
+                Ok(self.activate_mofid_oidc_session(account, &cfg, session).await)
             }
             PendingLoginChallenge::AgahOidc {
                 authority,
@@ -4919,6 +5045,17 @@ mod tests {
             "credits": [{ "amount": 25_000_000 }, { "amount": 5_000_000 }]
         });
         assert_eq!(parse_buying_power_value(&mofid_bp), Some(130_000_000));
+
+        let mofid_easy_money = json!({
+            "t0": 3_511_380,
+            "t1": 3_511_380,
+            "t2": 3_511_380,
+            "buyPowerT0": 3_511_380,
+            "buyPowerT1": 3_511_380,
+            "buyPowerT2": 3_511_380,
+            "credit": 0
+        });
+        assert_eq!(parse_buying_power_value(&mofid_easy_money), Some(3_511_380));
 
         let agah_bp = json!({
             "data": {
@@ -5890,9 +6027,11 @@ mod tests {
         let pkce_challenge = Arc::new(RwLock::new(String::new()));
         let seen_token_form = Arc::new(RwLock::new(HashMap::<String, String>::new()));
         let seen_post_form = Arc::new(RwLock::new(HashMap::<String, String>::new()));
+        let same_login_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let pc = Arc::clone(&pkce_challenge);
         let stf = Arc::clone(&seen_token_form);
         let spf = Arc::clone(&seen_post_form);
+        let slh = Arc::clone(&same_login_hits);
 
         let (base_url, handle) = spawn_mock_server(move |req| {
             let path_only = req.path.split('?').next().unwrap_or("");
@@ -5973,6 +6112,18 @@ mod tests {
                         }),
                     )
                 }
+                ("POST", "/easy/api/account/same-login") => {
+                    assert_eq!(
+                        req.headers.get("authorization").map(String::as_str),
+                        Some("Bearer jwt.mofid.access.token")
+                    );
+                    assert!(
+                        !req.headers.contains_key("cookie"),
+                        "SSO cookies must not be forwarded to api-mts Bearer calls"
+                    );
+                    slh.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    MockHttpResp::json(200, json!({}))
+                }
                 _ => MockHttpResp::text(404, "not found"),
             }
         })
@@ -5981,6 +6132,7 @@ mod tests {
         let mut cfg = BrokerEndpointConfig::default_for(BrokerKind::MofidEasyTrader);
         cfg.dry_run = false;
         cfg.web_login_url = Some(base_url.clone());
+        cfg.api_base_url = Some(base_url.clone());
         let adapter = HttpBrokerAdapter::new(cfg);
         let acc = Account::new(
             "مفید".into(),
@@ -5992,6 +6144,7 @@ mod tests {
 
         let sess = adapter.login(&acc, None).await.unwrap();
         assert_eq!(sess.token, "jwt.mofid.access.token");
+        assert_eq!(same_login_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(sess
             .cookie_header
             .as_deref()
@@ -6059,6 +6212,7 @@ mod tests {
                     200,
                     json!({ "access_token": "jwt.mofid.after.otp" }),
                 ),
+                ("POST", "/easy/api/account/same-login") => MockHttpResp::json(200, json!({})),
                 _ => MockHttpResp::text(404, "not found"),
             }
         })
@@ -6066,7 +6220,8 @@ mod tests {
 
         let mut cfg = BrokerEndpointConfig::default_for(BrokerKind::MofidEasyTrader);
         cfg.dry_run = false;
-        cfg.web_login_url = Some(base_url);
+        cfg.web_login_url = Some(base_url.clone());
+        cfg.api_base_url = Some(base_url);
         let adapter = HttpBrokerAdapter::new(cfg);
         let acc = Account::new(
             "مفید 2FA".into(),
@@ -6156,15 +6311,20 @@ mod tests {
                 }
                 ("POST", "/api/v1/users/oidc-authenticate") => {
                     let body_json: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
-                    assert_eq!(body_json["token"], "jwt.agah.live");
+                    assert_eq!(body_json["clientKey"], AGAH_CLIENT_KEY);
+                    assert_eq!(
+                        req.headers.get("authorizationoidc").map(String::as_str),
+                        Some("Bearer jwt.agah.live")
+                    );
                     MockHttpResp::json(
                         200,
                         json!({
-                            "errorCode": 0,
+                            "errorCode": -1,
                             "data": {
                                 "accessToken": "agah.oms.exchanged",
                                 "refreshToken": "agah.ref.1",
-                                "bourseCode": "AGH-101"
+                                "bourseCode": "AGH-101",
+                                "userIdentifier": "agah-uid-1"
                             }
                         }),
                     )
@@ -6406,7 +6566,7 @@ mod tests {
                         MockHttpResp::json(
                             200,
                             json!({
-                                "errorCode": "TwoFactorLogin",
+                                "errorCode": 3007,
                                 "message": "نیاز به کد دو مرحله‌ای آگاه",
                                 "data": { "token": "tfa-1" }
                             }),
@@ -6415,16 +6575,30 @@ mod tests {
                         MockHttpResp::json(
                             200,
                             json!({
-                                "errorCode": 0,
-                                "data": { "accessToken": "agah.oms.v2", "bourseCode": "AGH-77" }
+                                "errorCode": -1,
+                                "data": {
+                                    "accessToken": "agah.oms.v2",
+                                    "bourseCode": "AGH-77",
+                                    "userIdentifier": "uid-77"
+                                }
                             }),
                         )
                     }
                 }
-                ("GET", "/api/v1/financialaccounts/balances") => MockHttpResp::json(
-                    200,
-                    json!({ "isSuccess": true, "data": { "tradableBalanceT1": 55_000_000 } }),
-                ),
+                ("GET", "/api/v1/financialaccounts/balances") => {
+                    assert_eq!(
+                        req.headers.get("authorizationoidc").map(String::as_str),
+                        Some("Bearer oidc.agah.1")
+                    );
+                    assert_eq!(
+                        req.headers.get("useridentifier").map(String::as_str),
+                        Some("uid-77")
+                    );
+                    MockHttpResp::json(
+                        200,
+                        json!({ "isSuccess": true, "data": { "tradableBalanceT1": 55_000_000 } }),
+                    )
+                }
                 ("GET", "/api/v1/order/liveDecisions") => MockHttpResp::json(
                     200,
                     json!({
@@ -6711,6 +6885,11 @@ mod tests {
             Some("حساب کاربری شما مسدود شده است")
         );
 
+        let waf_html = r#"<html><head><title>WAF</title></head><body><h1 class="title">کاربر گرامی، درخواست شما معتبر نمی‌باشد.</h1><div class="support">14043891037204748049</div></body></html>"#;
+        let waf_err = extract_html_error_fa(waf_html).unwrap();
+        assert!(waf_err.contains("WAF"));
+        assert!(waf_err.contains("14043891037204748049"));
+
         let debug_sample = r#"<form><input name="__RequestVerificationToken" type="hidden" value="secret-rv-999" /></form>"#;
         let written_path = save_login_debug_html(
             BrokerKind::MofidEasyTrader,
@@ -6769,7 +6948,7 @@ mod tests {
             "مفید".into(),
             "سهام".into(),
             BrokerKind::MofidEasyTrader,
-            "3430259592".into(),
+            "0011223344".into(),
             "wrong".into(),
         );
 
@@ -6785,5 +6964,129 @@ mod tests {
         }
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mofid_oidc_does_not_inject_duplicate_return_url_into_post_body() {
+        let seen_form = Arc::new(RwLock::new(HashMap::<String, String>::new()));
+        let seen_ua = Arc::new(RwLock::new(String::new()));
+        let sf = Arc::clone(&seen_form);
+        let sua = Arc::clone(&seen_ua);
+
+        let (base_url, handle) = spawn_mock_server(move |req| {
+            let path_only = req.path.split('?').next().unwrap_or("");
+            match (req.method.as_str(), path_only) {
+                ("GET", "/connect/authorize") => MockHttpResp::html(302, "")
+                    .with_header("Location", "/Login?ReturnUrl=%2Fconnect%2Fauthorize%2Fcallback%3Fclient_id%3Deasy_pkce"),
+                ("GET", "/Login") => MockHttpResp::html(
+                    200,
+                    r#"<!doctype html><html><body>
+                        <form id="primary_form" method="post" action="/Login?ReturnUrl=%2Fconnect%2Fauthorize%2Fcallback%3Fclient_id%3Deasy_pkce">
+                            <input name="Username" type="text" />
+                            <input name="Password" type="password" />
+                            <input name="__RequestVerificationToken" type="hidden" value="rv-waf-1" />
+                        </form></body></html>"#,
+                ),
+                ("POST", "/Login") => {
+                    *sua.write().unwrap() = req.headers.get("user-agent").cloned().unwrap_or_default();
+                    *sf.write().unwrap() = parse_form_urlencoded(&req.body);
+                    MockHttpResp::html(302, "")
+                        .with_header("Location", "https://d.easytrader.ir/auth-callback?code=ok-1")
+                }
+                ("POST", "/connect/token") => {
+                    MockHttpResp::json(200, json!({ "access_token": "mofid-waf-clean-jwt" }))
+                }
+                _ => MockHttpResp::text(404, "not found"),
+            }
+        })
+        .await;
+
+        let mut cfg = BrokerEndpointConfig::default_for(BrokerKind::MofidEasyTrader);
+        cfg.dry_run = false;
+        cfg.web_login_url = Some(base_url.clone());
+        cfg.api_base_url = Some(base_url);
+        let adapter = HttpBrokerAdapter::new(cfg);
+        let acc = Account::new("مفید".into(), "سهام".into(), BrokerKind::MofidEasyTrader, "u".into(), "p@123".into());
+        let sess = adapter.login(&acc, None).await.unwrap();
+        assert_eq!(sess.token, "mofid-waf-clean-jwt");
+
+        let form = seen_form.read().unwrap().clone();
+        assert!(!form.contains_key("ReturnUrl"), "unexpected ReturnUrl in POST body: {form:?}");
+        assert_eq!(form.get("Username").map(String::as_str), Some("u"));
+        assert_eq!(form.get("Password").map(String::as_str), Some("p@123"));
+        assert_eq!(form.get("__RequestVerificationToken").map(String::as_str), Some("rv-waf-1"));
+        assert!(seen_ua.read().unwrap().starts_with("Mozilla/5.0"), "expected standard browser UA");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_mofid_and_agah_smoke_from_env() {
+        let Ok(user) = std::env::var("ALCHIMIST_TEST_USER") else {
+            return;
+        };
+        let Ok(pass) = std::env::var("ALCHIMIST_TEST_PASS") else {
+            return;
+        };
+
+        let mut mofid_cfg = BrokerEndpointConfig::default_for(BrokerKind::MofidEasyTrader);
+        mofid_cfg.dry_run = false;
+        let mofid = HttpBrokerAdapter::new(mofid_cfg);
+        let mofid_acc = Account::new(
+            "مفید تست".into(),
+            "سهام".into(),
+            BrokerKind::MofidEasyTrader,
+            user.clone(),
+            pass.clone(),
+        );
+        let sess = mofid
+            .login(&mofid_acc, None)
+            .await
+            .expect("live Mofid OIDC login should succeed");
+        assert!(!sess.token.is_empty());
+        assert!(sess.bourse_code.is_some());
+
+        let bp = mofid
+            .fetch_buying_power(&sess)
+            .await
+            .expect("live Mofid fetch_buying_power should succeed after same-login");
+        assert!(bp >= 0, "unexpected negative buying power: {bp}");
+
+        let orders = mofid
+            .fetch_active_orders(&sess, &mofid_acc)
+            .await
+            .expect("live Mofid fetch_active_orders should succeed after same-login");
+        println!(
+            "MOFID END-TO-END OK: token_len={} bourse_code_present={} buying_power={bp} active_orders={}",
+            sess.token.len(),
+            sess.bourse_code.is_some(),
+            orders.len()
+        );
+
+        let mut agah_cfg = BrokerEndpointConfig::default_for(BrokerKind::AgahWeb);
+        agah_cfg.dry_run = false;
+        let agah = HttpBrokerAdapter::new(agah_cfg);
+        let agah_acc = Account::new(
+            "آگاه تست".into(),
+            "سهام".into(),
+            BrokerKind::AgahWeb,
+            user,
+            pass,
+        );
+        match agah.login(&agah_acc, None).await {
+            Ok(agah_sess) => {
+                println!("AGAH IMMEDIATE LOGIN OK: token_len={}", agah_sess.token.len());
+            }
+            Err(BrokerError::CaptchaRequired {
+                captcha_image_base64,
+                detail,
+            }) => {
+                let img_len = captcha_image_base64.as_deref().map(str::len).unwrap_or(0);
+                assert!(img_len > 100, "expected non-empty Agah CAPTCHA image");
+                println!("AGAH CAPTCHA CHALLENGE OK: img_len={img_len} detail={detail}");
+            }
+            Err(other) => panic!("unexpected Agah login result: {other:?}"),
+        }
     }
 }
