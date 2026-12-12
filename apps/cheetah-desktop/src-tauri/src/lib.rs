@@ -627,8 +627,12 @@ async fn batch_login(
             match adapter.login(&acc, captcha).await {
                 Ok(mut session) => {
                     if !session.dry_run {
-                        if let Ok(bp) = adapter.fetch_buying_power(&session).await {
-                            session.buying_power = bp;
+                        match adapter.fetch_buying_power(&session).await {
+                            Ok(bp) => session.buying_power = bp,
+                            Err(err) => eprintln!(
+                                "WARN buying_power non-fatal for {}: {err}",
+                                acc.id
+                            ),
                         }
                     }
                     acc.is_logged_in = true;
@@ -1662,6 +1666,63 @@ async fn refresh_order_queues(
     Ok(orders)
 }
 
+async fn resolve_order_action_session(
+    state: &AppState,
+    target: &ActiveOrder,
+) -> Result<SessionState, String> {
+    if let Some(sess) = state.sessions.lock().await.get(&target.account_id).cloned() {
+        if !target.dry_run
+            && sess.token.trim().is_empty()
+            && sess
+                .cookie_header
+                .as_deref()
+                .is_none_or(|c| c.trim().is_empty())
+        {
+            return Err("ابتدا وارد حساب کارگزاری شوید".into());
+        }
+        return Ok(sess);
+    }
+
+    if !target.dry_run {
+        if let Ok(Some((tok, cookie_opt, _))) =
+            state.storage.load_account_session(&target.account_id)
+        {
+            let has_token = !tok.trim().is_empty();
+            let has_cookie = cookie_opt.as_deref().is_some_and(|c| !c.trim().is_empty());
+            if has_token || has_cookie {
+                let restored = SessionState {
+                    account_id: target.account_id.clone(),
+                    broker: target.broker,
+                    token: tok,
+                    cookie_header: cookie_opt,
+                    buying_power: 0,
+                    bourse_code: None,
+                    logged_in_at: Utc::now(),
+                    dry_run: false,
+                };
+                state
+                    .sessions
+                    .lock()
+                    .await
+                    .insert(target.account_id.clone(), restored.clone());
+                return Ok(restored);
+            }
+        }
+        return Err("ابتدا وارد حساب کارگزاری شوید".into());
+    }
+
+    Ok(SessionState {
+        account_id: target.account_id.clone(),
+        broker: target.broker,
+        token: String::new(),
+        cookie_header: None,
+        buying_power: 0,
+        bourse_code: None,
+        logged_in_at: Utc::now(),
+        dry_run: true,
+    })
+}
+
 #[tauri::command]
 async fn edit_active_order(
     state: State<'_, AppState>,
@@ -1684,17 +1745,7 @@ async fn edit_active_order(
         .find(|o| o.order_id == order_id)
         .ok_or_else(|| "سفارش مورد نظر یافت نشد".to_string())?;
 
-    let sessions = state.sessions.lock().await.clone();
-    let session = sessions.get(&target.account_id).cloned().unwrap_or(SessionState {
-        account_id: target.account_id.clone(),
-        broker: target.broker,
-        token: String::new(),
-        cookie_header: None,
-        buying_power: 0,
-        bourse_code: None,
-        logged_in_at: Utc::now(),
-        dry_run: target.dry_run,
-    });
+    let session = resolve_order_action_session(&state, &target).await?;
 
     if let Some(adapter) = state.registry.as_trait(target.broker) {
         adapter
@@ -1733,17 +1784,7 @@ async fn cancel_active_order(
         .find(|o| o.order_id == order_id)
         .ok_or_else(|| "سفارش مورد نظر یافت نشد".to_string())?;
 
-    let sessions = state.sessions.lock().await.clone();
-    let session = sessions.get(&target.account_id).cloned().unwrap_or(SessionState {
-        account_id: target.account_id.clone(),
-        broker: target.broker,
-        token: String::new(),
-        cookie_header: None,
-        buying_power: 0,
-        bourse_code: None,
-        logged_in_at: Utc::now(),
-        dry_run: target.dry_run,
-    });
+    let session = resolve_order_action_session(&state, &target).await?;
 
     if let Some(adapter) = state.registry.as_trait(target.broker) {
         adapter

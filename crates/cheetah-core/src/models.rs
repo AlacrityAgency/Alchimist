@@ -209,6 +209,7 @@ impl BrokerKind {
             Self::MofidEasyTrader | Self::MofidTitan => "https://d.easytrader.ir",
             Self::NahayatNeoTrader => "https://neotrader.nahayatnegar.com",
             Self::NahayatNahaRokh => "https://mobotrader.nahayatnegar.com",
+            Self::Smart => "https://online.mobinsb.ir",
             _ => self.default_base_url(),
         }
     }
@@ -216,6 +217,7 @@ impl BrokerKind {
     pub fn default_api_base_url(&self) -> &'static str {
         match self {
             Self::MofidEasyTrader | Self::MofidTitan => "https://api-mts.orbis.easytrader.ir",
+            Self::AgahWeb | Self::AgahOld => "https://tseonlineapi.agah.com",
             Self::FarabiHelium => "https://gateway.farabixo.com/api/v2",
             Self::NahayatNeoTrader | Self::NahayatNahaRokh => "https://www.nahayatnegar.com",
             _ => self.default_base_url(),
@@ -268,6 +270,7 @@ impl BrokerKind {
                 | Self::Datx
                 | Self::Lomino
                 | Self::Omex
+                | Self::RobotTrader
         )
     }
 
@@ -276,7 +279,13 @@ impl BrokerKind {
             Self::Omex => {
                 "پلتفرم امکس دامنه عمومی ثابتی ندارد؛ لطفا آدرس دقیق پرتال کارگزاری خود را در تنظیمات وارد کنید و از ورود واقعی (مرورگر) استفاده نمایید."
             }
-            Self::ExirWeb | Self::ExirOld | Self::OnlinePlus | Self::Chogan | Self::Smart | Self::Datx | Self::Lomino => {
+            Self::OnlinePlus | Self::Datx | Self::RobotTrader => {
+                "دامنه پیش‌فرض این کارگزاری پاسخ نمی‌دهد یا در دسترس نیست (خطای DNS/Timeout)؛ لطفا آدرس دقیق پرتال کارگزاری خود را در تنظیمات وارد کرده و از ورود واقعی (مرورگر) استفاده کنید."
+            }
+            Self::Smart => {
+                "پرتال ورود وب اسمارت (مبین‌سرمایه) روی online.mobinsb.ir تنظیم شده است (api.mobinsb.ir پاسخ نمی‌داد)؛ در صورت خطای ورود مستقیم، آدرس API یا پرتال اختصاصی را تنظیم کرده و از ورود واقعی (مرورگر) استفاده کنید."
+            }
+            Self::ExirWeb | Self::ExirOld | Self::Chogan | Self::Lomino => {
                 "این پلتفرم در کارگزاری‌های مختلف با زیردامنه اختصاصی ارائه می‌شود؛ در صورت نیاز آدرس دقیق پرتال کارگزاری را در تنظیمات ثبت کرده و از ورود واقعی (مرورگر) استفاده کنید."
             }
             Self::MofidEasyTrader | Self::MofidTitan => {
@@ -289,7 +298,7 @@ impl BrokerKind {
                 "ورود مستقیم از طریق OIDC فارابی (account.irfarabi.com) با نام کاربری، کلمه عبور و کپچای تصویری/کد تایید داخل برنامه انجام می‌شود."
             }
             Self::NahayatNeoTrader | Self::NahayatNahaRokh => {
-                "ورود مستقیم از طریق API احراز هویت نهایت‌نگر (www.nahayatnegar.com/online/v2/api/auth) با نام کاربری، کلمه عبور و کد تایید داخل برنامه انجام می‌شود."
+                "ورود مستقیم از طریق API احراز هویت نهایت‌نگر (www.nahayatnegar.com/online/v2/api/auth) انجام می‌شود؛ ارسال سفارش لحظه‌ای از طریق کانال پوش/سوکت (msg.nahayatnegar.com) هنوز تایید زنده نشده است."
             }
             Self::BidarTrader => {
                 "این کارگزاری دارای ورود تحت وب (SPA/SSO) است؛ برای دریافت نشست معتبر می‌توانید از ورود پشتیبان (مرورگر در تنظیمات) یا هدر/کوکی نشست استفاده کنید."
@@ -297,7 +306,7 @@ impl BrokerKind {
             Self::DanayanTrader | Self::HafezTrader | Self::SkyTrader | Self::Prana => {
                 "از پروتکل تدبیر آنلاین‌پلاس با کپچا/کد تایید کاربر یا «ورود واقعی (مرورگر)» پشتیبانی می‌کند."
             }
-            Self::KianTrader | Self::RobotTrader => {
+            Self::KianTrader => {
                 "در صورت خطای ورود مستقیم، آدرس پرتال کارگزاری را در تنظیمات بررسی کرده یا از «ورود واقعی (مرورگر)» استفاده کنید."
             }
         }
@@ -745,20 +754,20 @@ impl BrokerEndpointConfig {
                     "/api/v1/accounting/remain",
                 ),
                 BrokerProtocol::MofidEasyTrader => (
-                    "/api/v1/oms/order",
+                    "/core/api/v2/order",
                     "/api/v1/auth/login",
-                    "/api/v1/oms/orders/open",
-                    "/api/v1/oms/order/edit",
-                    "/api/v1/oms/order/cancel",
-                    "/api/v1/oms/remain",
+                    "/core/api/order",
+                    "/core/api/v2/order",
+                    "/core/api/v2/delete-order",
+                    "/easy/api/money",
                 ),
                 BrokerProtocol::AgahAsa => (
-                    "/api/v1/Order/Send",
+                    "/api/v1/order",
                     "/api/v1/auth/login",
-                    "/api/v1/Order/OpenOrders",
-                    "/api/v1/Order/Edit",
-                    "/api/v1/Order/Cancel",
-                    "/api/v1/Account/Remain",
+                    "/api/v1/order/liveDecisions",
+                    "/api/v1/order",
+                    "/api/v1/order/{id}/cancel",
+                    "/api/v1/financialaccounts/balances",
                 ),
                 BrokerProtocol::GenericRest => (
                     "/api/v1/order",
@@ -769,6 +778,15 @@ impl BrokerEndpointConfig {
                     "/api/v1/remain",
                 ),
             };
+        let (order_path, orders_path, edit_order_path, cancel_order_path) = match kind {
+            BrokerKind::FarabiHelium => (
+                "/orders",
+                "/oms-orders",
+                "/orders",
+                "/orders/cancel",
+            ),
+            _ => (order_path, orders_path, edit_order_path, cancel_order_path),
+        };
         let web_login = kind.default_web_login_url();
         let api_base = kind.default_api_base_url();
         Self {
@@ -911,7 +929,42 @@ mod tests {
         assert!(BrokerKind::Chogan.requires_custom_portal_url());
         assert!(BrokerKind::Smart.requires_custom_portal_url());
         assert!(BrokerKind::Datx.requires_custom_portal_url());
+        assert!(BrokerKind::RobotTrader.requires_custom_portal_url());
         assert!(!BrokerKind::DanayanTrader.requires_custom_portal_url());
+
+        // Verify v0.6.2 verified broker endpoints
+        assert_eq!(
+            BrokerKind::AgahWeb.default_api_base_url(),
+            "https://tseonlineapi.agah.com"
+        );
+        let agah_cfg = BrokerEndpointConfig::default_for(BrokerKind::AgahWeb);
+        assert_eq!(agah_cfg.order_path, "/api/v1/order");
+        assert_eq!(agah_cfg.orders_path, "/api/v1/order/liveDecisions");
+        assert_eq!(agah_cfg.edit_order_path, "/api/v1/order");
+        assert_eq!(agah_cfg.cancel_order_path, "/api/v1/order/{id}/cancel");
+        assert_eq!(agah_cfg.remain_path, "/api/v1/financialaccounts/balances");
+
+        let mofid_cfg = BrokerEndpointConfig::default_for(BrokerKind::MofidEasyTrader);
+        assert_eq!(mofid_cfg.order_path, "/core/api/v2/order");
+        assert_eq!(mofid_cfg.orders_path, "/core/api/order");
+        assert_eq!(mofid_cfg.edit_order_path, "/core/api/v2/order");
+        assert_eq!(mofid_cfg.cancel_order_path, "/core/api/v2/delete-order");
+        assert_eq!(mofid_cfg.remain_path, "/easy/api/money");
+
+        let farabi_cfg = BrokerEndpointConfig::default_for(BrokerKind::FarabiHelium);
+        assert_eq!(
+            farabi_cfg.api_base_url.as_deref(),
+            Some("https://gateway.farabixo.com/api/v2")
+        );
+        assert_eq!(farabi_cfg.order_path, "/orders");
+        assert_eq!(farabi_cfg.orders_path, "/oms-orders");
+        assert_eq!(farabi_cfg.edit_order_path, "/orders");
+        assert_eq!(farabi_cfg.cancel_order_path, "/orders/cancel");
+
+        assert_eq!(
+            BrokerKind::Smart.default_web_login_url(),
+            "https://online.mobinsb.ir"
+        );
     }
 
     #[test]

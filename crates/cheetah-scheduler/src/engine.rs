@@ -177,30 +177,24 @@ impl SchedulerEngine {
                         logged_in_at: chrono::Utc::now(),
                         dry_run: true,
                     },
-                    None => match adapter.login(&acc, None).await {
-                        Ok(mut s) => {
-                            s.dry_run = s.dry_run || dry_run;
-                            s
-                        }
-                        Err(err) => {
-                            return OrderResult {
-                                id: format!("err-{}-{}", acc.id, wave_idx),
-                                account_id: acc.id,
-                                account_title: acc.title,
-                                broker: acc.broker,
-                                symbol_isin: order.symbol_isin,
-                                side: order.side,
-                                price: order.price,
-                                quantity: order.quantity,
-                                success: false,
-                                broker_order_id: None,
-                                message: err.to_string(),
-                                latency_ms: 0,
-                                dry_run,
-                                timestamp: chrono::Utc::now(),
-                            };
-                        }
-                    },
+                    None => {
+                        return OrderResult {
+                            id: format!("err-{}-{}", acc.id, wave_idx),
+                            account_id: acc.id,
+                            account_title: acc.title,
+                            broker: acc.broker,
+                            symbol_isin: order.symbol_isin,
+                            side: order.side,
+                            price: order.price,
+                            quantity: order.quantity,
+                            success: false,
+                            broker_order_id: None,
+                            message: "حساب وارد نشده است؛ ابتدا دکمه ورود را بزنید".into(),
+                            latency_ms: 0,
+                            dry_run: false,
+                            timestamp: chrono::Utc::now(),
+                        };
+                    }
                 };
 
                 match adapter.place_order(&session, &acc, &order).await {
@@ -675,5 +669,73 @@ mod tests {
         );
         assert_eq!(finished_total, Some(total_orders));
         assert_eq!(finished_cancelled, Some(false));
+    }
+
+    #[tokio::test]
+    async fn test_live_mode_missing_session_fails_fast_without_calling_login() {
+        use cheetah_core::BrokerEndpointConfig;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let server_task = tokio::spawn(async move {
+            loop {
+                if let Ok((_sock, _)) = listener.accept().await {
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+
+        let mut cfg = BrokerEndpointConfig::default_for(BrokerKind::DanayanTrader);
+        cfg.dry_run = false;
+        cfg.base_url = format!("http://{addr}");
+        cfg.web_login_url = Some(format!("http://{addr}"));
+        cfg.api_base_url = Some(format!("http://{addr}"));
+
+        let reg = BrokerRegistry::new(vec![cfg]);
+        let engine = SchedulerEngine::new(reg, CommissionEngine::default_iranian_market());
+        let accounts = vec![Account::new(
+            "حساب لایو".into(),
+            "سهام".into(),
+            BrokerKind::DanayanTrader,
+            "u1".into(),
+            "p1".into(),
+        )];
+        let order = OrderRequest {
+            symbol_isin: "IRO1FOLD0001".into(),
+            symbol_name: "فولاد".into(),
+            side: OrderSide::Buy,
+            price: 4410,
+            quantity: 1000,
+            validity: OrderValidity::Day,
+            use_buying_power: false,
+        };
+
+        let results = engine
+            .fire_once(
+                accounts,
+                HashMap::new(),
+                order,
+                HashMap::new(),
+                false,
+                StaggerScope::Accounts,
+                0,
+            )
+            .await;
+
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].success);
+        assert!(!results[0].dry_run);
+        assert_eq!(
+            results[0].message,
+            "حساب وارد نشده است؛ ابتدا دکمه ورود را بزنید"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        server_task.abort();
     }
 }

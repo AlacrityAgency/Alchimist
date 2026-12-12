@@ -2874,7 +2874,7 @@ export default function App() {
 
         <div className="flex items-center gap-2">
           <span className="text-[var(--fg-muted)]">نسخه:</span>
-          <Badge variant="alchemy">0.6.1</Badge>
+          <Badge variant="alchemy">0.6.2</Badge>
         </div>
       </footer>
 

@@ -470,36 +470,46 @@ pub fn build_order_payload(protocol: BrokerProtocol, order: &OrderRequest) -> Va
                 OrderSide::Buy => 0,
                 OrderSide::Sell => 1,
             };
+            // M$2 enum in d.easytrader.ir: Day=0, ValidToCancellation=2, ExecuteAndRemove=3
             let validity_code = match order.validity {
-                OrderValidity::Day => 74,
-                OrderValidity::GoodTillCancel => 68,
-                OrderValidity::FillAndKill => 69,
-            };
-            json!({
-                "symbolIsin": order.symbol_isin,
-                "price": order.price,
-                "quantity": order.quantity,
-                "side": side_num,
-                "validityType": validity_code,
-                "orderFrom": 34
-            })
-        }
-        BrokerProtocol::AgahAsa => {
-            let side_num = match order.side {
-                OrderSide::Buy => 1,
-                OrderSide::Sell => 2,
-            };
-            let validity_num = match order.validity {
-                OrderValidity::Day => 1,
+                OrderValidity::Day => 0,
                 OrderValidity::GoodTillCancel => 2,
                 OrderValidity::FillAndKill => 3,
             };
             json!({
-                "isin": order.symbol_isin,
-                "side": side_num,
+                "order": {
+                    "symbolIsin": order.symbol_isin,
+                    "price": order.price,
+                    "quantity": order.quantity,
+                    "side": side_num,
+                    "validityType": validity_code,
+                    "validityDate": Value::Null,
+                    "orderFrom": 34
+                }
+            })
+        }
+        BrokerProtocol::AgahAsa => {
+            // Lt enum in online.agah.com: buy=1, sell=2
+            let side_num = match order.side {
+                OrderSide::Buy => 1,
+                OrderSide::Sell => 2,
+            };
+            // oh enum in online.agah.com: Day=1, GoodTillCancelled=3, FillAndKill=4
+            let validity_num = match order.validity {
+                OrderValidity::Day => 1,
+                OrderValidity::GoodTillCancel => 3,
+                OrderValidity::FillAndKill => 4,
+            };
+            json!({
+                "nscId": order.symbol_isin,
+                "orderSide": side_num,
                 "price": order.price,
                 "quantity": order.quantity,
-                "validity": validity_num
+                "validityType": validity_num,
+                "validityDate": Value::Null,
+                "disclosedQuantity": Value::Null,
+                "minimumQuantity": Value::Null,
+                "creationDate": Utc::now().to_rfc3339()
             })
         }
         BrokerProtocol::GenericRest => {
@@ -515,6 +525,35 @@ pub fn build_order_payload(protocol: BrokerProtocol, order: &OrderRequest) -> Va
                 "quantity": order.quantity
             })
         }
+    }
+}
+
+/// Builds broker- and protocol-specific order submission JSON (e.g. Farabi /orders overrides).
+pub fn build_order_payload_for(
+    kind: BrokerKind,
+    protocol: BrokerProtocol,
+    order: &OrderRequest,
+) -> Value {
+    match kind {
+        BrokerKind::FarabiHelium => {
+            let side_num = match order.side {
+                OrderSide::Buy => 1,
+                OrderSide::Sell => 2,
+            };
+            let validity_num = match order.validity {
+                OrderValidity::Day => 1,
+                OrderValidity::GoodTillCancel => 3,
+                OrderValidity::FillAndKill => 4,
+            };
+            json!({
+                "instrumentIdentification": order.symbol_isin,
+                "orderSide": side_num,
+                "quantity": order.quantity,
+                "price": order.price,
+                "validityType": validity_num
+            })
+        }
+        _ => build_order_payload(protocol, order),
     }
 }
 
@@ -536,26 +575,76 @@ pub fn build_edit_payload(
             "price": new_price,
             "quantity": new_quantity
         }),
-        BrokerProtocol::MofidEasyTrader | BrokerProtocol::AgahAsa | BrokerProtocol::GenericRest => {
-            json!({
+        BrokerProtocol::MofidEasyTrader => json!({
+            "modifyOrder": {
+                "id": order_id,
                 "orderId": order_id,
-                "order_id": order_id,
                 "price": new_price,
                 "quantity": new_quantity
-            })
-        }
+            }
+        }),
+        BrokerProtocol::AgahAsa => json!({
+            "decisionId": order_id,
+            "orderId": order_id,
+            "price": new_price,
+            "quantity": new_quantity,
+            "expectedRemainingQuantity": new_quantity,
+            "creationDate": Utc::now().to_rfc3339()
+        }),
+        BrokerProtocol::GenericRest => json!({
+            "orderId": order_id,
+            "order_id": order_id,
+            "price": new_price,
+            "quantity": new_quantity
+        }),
     }
 }
 
-/// Extracts buying power across Tadbir, Exir, EasyTrader, and Agah response shapes.
+pub fn build_edit_payload_for(
+    kind: BrokerKind,
+    protocol: BrokerProtocol,
+    order_id: &str,
+    new_price: i64,
+    new_quantity: i64,
+) -> Value {
+    match kind {
+        BrokerKind::FarabiHelium => json!({
+            "orderId": order_id,
+            "price": new_price,
+            "quantity": new_quantity
+        }),
+        _ => build_edit_payload(protocol, order_id, new_price, new_quantity),
+    }
+}
+
+/// Extracts buying power across Tadbir, Exir, EasyTrader, Farabi, and Agah response shapes.
 pub fn parse_buying_power_value(v: &Value) -> Option<i64> {
+    if let Some(bp) = v
+        .get("buyingPower")
+        .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)))
+    {
+        if let Some(credits) = v.get("credits").and_then(|c| c.as_array()) {
+            let credit_sum: i64 = credits
+                .iter()
+                .filter_map(|item| {
+                    item.get("amount")
+                        .and_then(|a| a.as_i64().or_else(|| a.as_f64().map(|f| f as i64)))
+                })
+                .sum();
+            return Some(bp + credit_sum);
+        }
+        return Some(bp);
+    }
+
     let keys = [
-        "buyingPower",
         "BuyingPower",
         "RealPower",
         "realPower",
         "purchasePower",
         "PurchasePower",
+        "tradableBalanceT1",
+        "tradableBalanceT2",
+        "lastBalance",
         "AccountRemain",
         "remain",
         "Remain",
@@ -590,6 +679,7 @@ pub fn parse_active_orders_value(v: &Value, account: &Account) -> Vec<ActiveOrde
     for item in items {
         let oid = item
             .get("orderId")
+            .or_else(|| item.get("decisionId"))
             .or_else(|| item.get("order_id"))
             .or_else(|| item.get("id"))
             .and_then(|x| {
@@ -600,6 +690,8 @@ pub fn parse_active_orders_value(v: &Value, account: &Account) -> Vec<ActiveOrde
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let isin = item
             .get("isin")
+            .or_else(|| item.get("nscId"))
+            .or_else(|| item.get("instrumentIdentification"))
             .or_else(|| item.get("insMaxLcode"))
             .or_else(|| item.get("symbolIsin"))
             .and_then(|x| x.as_str())
@@ -608,20 +700,28 @@ pub fn parse_active_orders_value(v: &Value, account: &Account) -> Vec<ActiveOrde
         let sym = item
             .get("symbol")
             .or_else(|| item.get("symbolName"))
+            .or_else(|| item.get("instrumentName"))
+            .or_else(|| item.get("instrumentTitle"))
             .and_then(|x| x.as_str())
             .unwrap_or(&isin)
             .to_string();
         let price = item
             .get("price")
             .or_else(|| item.get("orderPrice"))
-            .and_then(|x| x.as_i64())
+            .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)))
             .unwrap_or(0);
         let qty = item
-            .get("quantity")
+            .get("remainingQuantity")
+            .or_else(|| item.get("quantity"))
+            .or_else(|| item.get("targetQuantity"))
             .or_else(|| item.get("orderCount"))
-            .and_then(|x| x.as_i64())
+            .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)))
             .unwrap_or(0);
-        let side = match item.get("side").or_else(|| item.get("orderSide")) {
+        let side = match item
+            .get("side")
+            .or_else(|| item.get("orderSide"))
+            .or_else(|| item.get("orderSideId"))
+        {
             Some(s) if s.as_i64() == Some(66) || s.as_i64() == Some(2) || s.as_str() == Some("SIDE_SELL") => OrderSide::Sell,
             _ => OrderSide::Buy,
         };
@@ -673,7 +773,7 @@ pub struct HttpBrokerAdapter {
 impl HttpBrokerAdapter {
     pub fn new(config: BrokerEndpointConfig) -> Self {
         let timeout = Duration::from_millis(config.timeout_ms.max(1000));
-        let ua = "Alchimist/0.6.1 (Clean-Room Desktop Client)";
+        let ua = "Alchimist/0.6.2 (Clean-Room Desktop Client)";
         let client = Client::builder()
             .tcp_nodelay(true)
             .pool_max_idle_per_host(32)
@@ -1116,12 +1216,14 @@ impl HttpBrokerAdapter {
         cfg: &BrokerEndpointConfig,
         session: &SessionState,
     ) -> reqwest::RequestBuilder {
-        let base = Self::effective_api_base(cfg)
-            .unwrap_or_else(|_| cfg.base_url.trim_end_matches('/').to_string());
-        if !base.is_empty() {
+        let origin_base = Self::effective_web_login_base(cfg)
+            .ok()
+            .or_else(|| Self::effective_api_base(cfg).ok())
+            .unwrap_or_else(|| cfg.base_url.trim_end_matches('/').to_string());
+        if !origin_base.is_empty() {
             req = req
-                .header("Origin", &base)
-                .header("Referer", format!("{base}/"));
+                .header("Origin", &origin_base)
+                .header("Referer", format!("{origin_base}/"));
         }
 
         if cfg.protocol == BrokerProtocol::TadbirOnlinePlus {
@@ -1747,6 +1849,118 @@ impl HttpBrokerAdapter {
             })
     }
 
+    async fn exchange_agah_oidc_session(
+        &self,
+        cfg: &BrokerEndpointConfig,
+        oidc_access_token: &str,
+        cookie_header: Option<&str>,
+    ) -> Result<(String, Option<String>), BrokerError> {
+        let api_base = Self::effective_api_base(cfg)?;
+        let exchange_url = Self::join_url(&api_base, "/api/v1/users/oidc-authenticate");
+        let origin_base = Self::effective_web_login_base(cfg).unwrap_or_else(|_| api_base.clone());
+
+        let mut req = self
+            .client
+            .post(&exchange_url)
+            .header("Origin", &origin_base)
+            .header("Referer", format!("{origin_base}/"))
+            .json(&json!({ "token": oidc_access_token }));
+        if let Some(c) = cookie_header.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header("Cookie", c);
+        }
+
+        let resp = req.send().await.map_err(|e| {
+            BrokerError::AuthFailed(format!("خطا در تبادل توکن OIDC آگاه با {exchange_url}: {e}"))
+        })?;
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let body = resp.text().await.unwrap_or_default();
+
+        if !status.is_success() {
+            return Err(BrokerError::AuthFailed(Self::format_http_diagnostic(
+                self.kind,
+                &exchange_url,
+                status,
+                ct.as_deref(),
+                &body,
+            )));
+        }
+        if Self::is_html_response(ct.as_deref(), &body) {
+            return Err(BrokerError::AuthFailed(format!(
+                "پاسخ HTML به جای JSON از {exchange_url} دریافت شد"
+            )));
+        }
+        let val: Value = serde_json::from_str(&body).map_err(|e| {
+            BrokerError::Protocol(format!(
+                "پاسخ غیرJSON از {exchange_url}: {e} — {}",
+                Self::clean_excerpt(&body, 140)
+            ))
+        })?;
+
+        let msg = val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(err_code) = val.get("errorCode") {
+            let is_two_factor = err_code
+                .as_str()
+                .map(|s| s.eq_ignore_ascii_case("TwoFactorLogin"))
+                .unwrap_or(false);
+            if is_two_factor {
+                return Err(BrokerError::OtpRequired {
+                    contact_point: "otp".into(),
+                    destination: None,
+                    detail: msg.unwrap_or_else(|| {
+                        "کد تایید دو مرحله‌ای کارگزاری آگاه مورد نیاز است".into()
+                    }),
+                });
+            }
+            let is_none = err_code.as_i64() == Some(0)
+                || err_code
+                    .as_str()
+                    .map(|s| s.eq_ignore_ascii_case("None") || s.is_empty())
+                    .unwrap_or(false);
+            if !is_none {
+                return Err(BrokerError::AuthFailed(msg.unwrap_or_else(|| {
+                    format!(
+                        "خطای تبادل توکن آگاه ({exchange_url}): {}",
+                        Self::clean_excerpt(&body, 140)
+                    )
+                })));
+            }
+        }
+
+        let data = val.get("data").unwrap_or(&val);
+        let oms_token = data
+            .get("accessToken")
+            .or_else(|| data.get("token"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                BrokerError::AuthFailed(msg.unwrap_or_else(|| {
+                    format!(
+                        "فیلد data.accessToken در پاسخ {exchange_url} یافت نشد: {}",
+                        Self::clean_excerpt(&body, 140)
+                    )
+                }))
+            })?;
+        let bourse_code = data
+            .get("bourseCode")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Ok((oms_token, bourse_code))
+    }
+
     async fn fetch_agah_captcha_internal(
         &self,
         authority: &str,
@@ -2338,7 +2552,7 @@ impl HttpBrokerAdapter {
                 .follow_redirects_for_html_or_code(auth_url.as_str(), &authority, &mut cookies)
                 .await?;
             if let Some(code) = immediate_code {
-                let token = self
+                let oidc_token = self
                     .exchange_oidc_code(
                         &authority,
                         "tse_online_client_spa",
@@ -2348,14 +2562,18 @@ impl HttpBrokerAdapter {
                         &cookies,
                     )
                     .await?;
+                let cookie_hdr = Self::format_cookie_header(&cookies);
+                let (token, bourse_code) = self
+                    .exchange_agah_oidc_session(cfg, &oidc_token, cookie_hdr.as_deref())
+                    .await?;
                 self.clear_pending_challenge(&account.id);
                 return Ok(SessionState {
                     account_id: account.id.clone(),
                     broker: self.kind,
                     token,
-                    cookie_header: Self::format_cookie_header(&cookies),
+                    cookie_header: cookie_hdr,
                     buying_power: account.buying_power,
-                    bourse_code: account.bourse_code.clone(),
+                    bourse_code: bourse_code.or_else(|| account.bourse_code.clone()),
                     logged_in_at: Utc::now(),
                     dry_run: false,
                 });
@@ -2450,7 +2668,7 @@ impl HttpBrokerAdapter {
             };
             let next_url = resolve_relative_url(&form_action, &loc_raw);
             if let Some(code) = extract_query_param(&next_url, "code") {
-                let token = self
+                let oidc_token = self
                     .exchange_oidc_code(
                         &authority,
                         "tse_online_client_spa",
@@ -2460,14 +2678,18 @@ impl HttpBrokerAdapter {
                         &cookies,
                     )
                     .await?;
+                let cookie_hdr = Self::format_cookie_header(&cookies);
+                let (token, bourse_code) = self
+                    .exchange_agah_oidc_session(cfg, &oidc_token, cookie_hdr.as_deref())
+                    .await?;
                 self.clear_pending_challenge(&account.id);
                 return Ok(SessionState {
                     account_id: account.id.clone(),
                     broker: self.kind,
                     token,
-                    cookie_header: Self::format_cookie_header(&cookies),
+                    cookie_header: cookie_hdr,
                     buying_power: account.buying_power,
-                    bourse_code: account.bourse_code.clone(),
+                    bourse_code: bourse_code.or_else(|| account.bourse_code.clone()),
                     logged_in_at: Utc::now(),
                     dry_run: false,
                 });
@@ -2477,7 +2699,7 @@ impl HttpBrokerAdapter {
                 .follow_redirects_for_html_or_code(&next_url, &authority, &mut cookies)
                 .await?;
             if let Some(code) = code_opt {
-                let token = self
+                let oidc_token = self
                     .exchange_oidc_code(
                         &authority,
                         "tse_online_client_spa",
@@ -2487,14 +2709,18 @@ impl HttpBrokerAdapter {
                         &cookies,
                     )
                     .await?;
+                let cookie_hdr = Self::format_cookie_header(&cookies);
+                let (token, bourse_code) = self
+                    .exchange_agah_oidc_session(cfg, &oidc_token, cookie_hdr.as_deref())
+                    .await?;
                 self.clear_pending_challenge(&account.id);
                 return Ok(SessionState {
                     account_id: account.id.clone(),
                     broker: self.kind,
                     token,
-                    cookie_header: Self::format_cookie_header(&cookies),
+                    cookie_header: cookie_hdr,
                     buying_power: account.buying_power,
-                    bourse_code: account.bourse_code.clone(),
+                    bourse_code: bourse_code.or_else(|| account.bourse_code.clone()),
                     logged_in_at: Utc::now(),
                     dry_run: false,
                 });
@@ -3732,21 +3958,30 @@ impl BrokerAdapter for HttpBrokerAdapter {
                 cookies,
                 ..
             } => {
-                self.submit_oidc_form_otp(
-                    account,
-                    "آگاه",
-                    "tse_online_client_spa",
-                    authority,
-                    redirect_uri,
-                    code_verifier,
-                    otp_action.unwrap_or(form_action),
-                    otp_field.unwrap_or_else(|| "Code".into()),
-                    verification_token,
-                    return_url,
-                    otp_trimmed,
-                    cookies,
-                )
-                .await
+                let mut session = self
+                    .submit_oidc_form_otp(
+                        account,
+                        "آگاه",
+                        "tse_online_client_spa",
+                        authority,
+                        redirect_uri,
+                        code_verifier,
+                        otp_action.unwrap_or(form_action),
+                        otp_field.unwrap_or_else(|| "Code".into()),
+                        verification_token,
+                        return_url,
+                        otp_trimmed,
+                        cookies,
+                    )
+                    .await?;
+                let (oms_token, bourse_code) = self
+                    .exchange_agah_oidc_session(&cfg, &session.token, session.cookie_header.as_deref())
+                    .await?;
+                session.token = oms_token;
+                if bourse_code.is_some() {
+                    session.bourse_code = bourse_code;
+                }
+                Ok(session)
             }
             PendingLoginChallenge::FarabiOidc {
                 authority,
@@ -4088,7 +4323,7 @@ impl BrokerAdapter for HttpBrokerAdapter {
 
         let base = Self::effective_api_base(&cfg)?;
         let url = Self::join_url(&base, &cfg.order_path);
-        let payload = build_order_payload(cfg.protocol, order);
+        let payload = build_order_payload_for(self.kind, cfg.protocol, order);
         let req = self.client.post(&url);
         let resp = self
             .apply_auth(req, &cfg, session)
@@ -4206,10 +4441,20 @@ impl BrokerAdapter for HttpBrokerAdapter {
             return Ok(());
         }
         let base = Self::effective_api_base(&cfg)?;
-        let url = Self::join_url(&base, &cfg.edit_order_path);
-        let payload = build_edit_payload(cfg.protocol, order_id, new_price, new_quantity);
+        let path = cfg.edit_order_path.replace("{id}", order_id);
+        let url = Self::join_url(&base, &path);
+        let payload = build_edit_payload_for(self.kind, cfg.protocol, order_id, new_price, new_quantity);
+        let req = if matches!(
+            cfg.protocol,
+            BrokerProtocol::AgahAsa | BrokerProtocol::MofidEasyTrader
+        ) || self.kind == BrokerKind::FarabiHelium
+        {
+            self.client.put(&url)
+        } else {
+            self.client.post(&url)
+        };
         let resp = self
-            .apply_auth(self.client.post(&url), &cfg, session)
+            .apply_auth(req, &cfg, session)
             .json(&payload)
             .send()
             .await?;
@@ -4258,10 +4503,29 @@ impl BrokerAdapter for HttpBrokerAdapter {
             return Ok(());
         }
         let base = Self::effective_api_base(&cfg)?;
-        let url = Self::join_url(&base, &cfg.cancel_order_path);
+        let path = cfg.cancel_order_path.replace("{id}", order_id);
+        let url = Self::join_url(&base, &path);
+        let (req, cancel_payload) = if cfg.protocol == BrokerProtocol::MofidEasyTrader {
+            (
+                self.client.delete(&url),
+                json!({ "orderId": order_id, "orderFrom": 34 }),
+            )
+        } else if cfg.protocol == BrokerProtocol::AgahAsa {
+            (
+                self.client.post(&url),
+                json!({ "creationDate": Utc::now().to_rfc3339() }),
+            )
+        } else if self.kind == BrokerKind::FarabiHelium {
+            (self.client.post(&url), json!({ "orderId": order_id }))
+        } else {
+            (
+                self.client.post(&url),
+                json!({ "orderId": order_id, "order_id": order_id }),
+            )
+        };
         let resp = self
-            .apply_auth(self.client.post(&url), &cfg, session)
-            .json(&json!({ "orderId": order_id, "order_id": order_id }))
+            .apply_auth(req, &cfg, session)
+            .json(&cancel_payload)
             .send()
             .await?;
         let status = resp.status();
@@ -4513,18 +4777,44 @@ mod tests {
         assert_eq!(exir["insMaxLcode"], "IRO1FOLD0001");
 
         let easy = build_order_payload(BrokerProtocol::MofidEasyTrader, &order);
-        assert_eq!(easy["side"], 0);
-        assert_eq!(easy["symbolIsin"], "IRO1FOLD0001");
+        assert_eq!(easy["order"]["side"], 0);
+        assert_eq!(easy["order"]["validityType"], 0);
+        assert_eq!(easy["order"]["symbolIsin"], "IRO1FOLD0001");
+        assert_eq!(easy["order"]["orderFrom"], 34);
 
         let agah = build_order_payload(BrokerProtocol::AgahAsa, &order);
-        assert_eq!(agah["side"], 1);
-        assert_eq!(agah["validity"], 1);
+        assert_eq!(agah["orderSide"], 1);
+        assert_eq!(agah["validityType"], 1);
+        assert_eq!(agah["nscId"], "IRO1FOLD0001");
+
+        let farabi = build_order_payload_for(
+            BrokerKind::FarabiHelium,
+            BrokerProtocol::GenericRest,
+            &order,
+        );
+        assert_eq!(farabi["instrumentIdentification"], "IRO1FOLD0001");
+        assert_eq!(farabi["orderSide"], 1);
 
         let rest = build_order_payload(BrokerProtocol::GenericRest, &order);
         assert_eq!(rest["side"], "BUY");
 
         let bp_json = json!({ "data": { "RealPower": 125_000_000 } });
         assert_eq!(parse_buying_power_value(&bp_json), Some(125_000_000));
+
+        let mofid_bp = json!({
+            "buyingPower": 100_000_000,
+            "credits": [{ "amount": 25_000_000 }, { "amount": 5_000_000 }]
+        });
+        assert_eq!(parse_buying_power_value(&mofid_bp), Some(130_000_000));
+
+        let agah_bp = json!({
+            "data": {
+                "tradableBalanceT1": 77_000_000,
+                "tradableBalanceT2": 80_000_000,
+                "lastBalance": 50_000_000
+            }
+        });
+        assert_eq!(parse_buying_power_value(&agah_bp), Some(77_000_000));
     }
 
     #[tokio::test]
@@ -5251,7 +5541,7 @@ mod tests {
                 "/Account/SetCookie" => {
                     MockHttpResp::html(302, "").with_header("Set-Cookie", "ASP.NET_SessionId=s1; HttpOnly")
                 }
-                "/Web/V1/Customer/GetRemain" | "/api/v1/oms/remain" => {
+                "/Web/V1/Customer/GetRemain" | "/easy/api/money" | "/api/v1/oms/remain" => {
                     MockHttpResp::json(200, json!({ "Data": { "RealPower": 77_000_000 }, "IsSuccessfull": true }))
                 }
                 "/Web/V1/Order/Post" => {
@@ -5751,6 +6041,21 @@ mod tests {
                         MockHttpResp::text(400, "invalid token request")
                     }
                 }
+                ("POST", "/api/v1/users/oidc-authenticate") => {
+                    let body_json: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+                    assert_eq!(body_json["token"], "jwt.agah.live");
+                    MockHttpResp::json(
+                        200,
+                        json!({
+                            "errorCode": 0,
+                            "data": {
+                                "accessToken": "agah.oms.exchanged",
+                                "refreshToken": "agah.ref.1",
+                                "bourseCode": "AGH-101"
+                            }
+                        }),
+                    )
+                }
                 _ => MockHttpResp::text(404, "not found"),
             }
         })
@@ -5758,7 +6063,8 @@ mod tests {
 
         let mut cfg = BrokerEndpointConfig::default_for(BrokerKind::AgahWeb);
         cfg.dry_run = false;
-        cfg.web_login_url = Some(base_url);
+        cfg.web_login_url = Some(base_url.clone());
+        cfg.api_base_url = Some(base_url);
         let adapter = HttpBrokerAdapter::new(cfg);
         let acc = Account::new(
             "آگاه".into(),
@@ -5786,7 +6092,8 @@ mod tests {
         assert!(refreshed.captcha_image_base64.starts_with("/9j/"));
 
         let sess = adapter.login(&acc, Some("7890")).await.unwrap();
-        assert_eq!(sess.token, "jwt.agah.live");
+        assert_eq!(sess.token, "agah.oms.exchanged");
+        assert_eq!(sess.bourse_code.as_deref(), Some("AGH-101"));
         let posted = seen_post_form.read().unwrap().clone();
         assert_eq!(posted.get("CapId").map(String::as_str), Some("cap-uuid-2"));
         assert_eq!(posted.get("Captcha").map(String::as_str), Some("7890"));
@@ -5958,6 +6265,321 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("ERSHAN_AUTH=direct204"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn agah_v062_oidc_exchange_two_factor_put_edit_and_cancel_path() {
+        let two_factor = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let tf = Arc::clone(&two_factor);
+        let log = Arc::new(RwLock::new(Vec::<(String, String, String)>::new()));
+        let log_c = Arc::clone(&log);
+
+        let (base_url, handle) = spawn_mock_server(move |req| {
+            let path = req.path.split('?').next().unwrap_or("").to_string();
+            log_c
+                .write()
+                .unwrap()
+                .push((req.method.clone(), path.clone(), req.body.clone()));
+            match (req.method.as_str(), path.as_str()) {
+                ("GET", "/connect/authorize") => MockHttpResp::html(302, "")
+                    .with_header("Location", "https://online.agah.com?code=imm-code-1"),
+                ("POST", "/connect/token") => {
+                    MockHttpResp::json(200, json!({ "access_token": "oidc.agah.1" }))
+                }
+                ("POST", "/api/v1/users/oidc-authenticate") => {
+                    if tf.load(std::sync::atomic::Ordering::SeqCst) {
+                        MockHttpResp::json(
+                            200,
+                            json!({
+                                "errorCode": "TwoFactorLogin",
+                                "message": "نیاز به کد دو مرحله‌ای آگاه",
+                                "data": { "token": "tfa-1" }
+                            }),
+                        )
+                    } else {
+                        MockHttpResp::json(
+                            200,
+                            json!({
+                                "errorCode": 0,
+                                "data": { "accessToken": "agah.oms.v2", "bourseCode": "AGH-77" }
+                            }),
+                        )
+                    }
+                }
+                ("GET", "/api/v1/financialaccounts/balances") => MockHttpResp::json(
+                    200,
+                    json!({ "isSuccess": true, "data": { "tradableBalanceT1": 55_000_000 } }),
+                ),
+                ("GET", "/api/v1/order/liveDecisions") => MockHttpResp::json(
+                    200,
+                    json!({
+                        "isSuccess": true,
+                        "data": [{
+                            "decisionId": "DEC-42",
+                            "nscId": "IRO1FOLD0001",
+                            "price": 4500,
+                            "remainingQuantity": 500,
+                            "orderSideId": 1
+                        }]
+                    }),
+                ),
+                ("PUT", "/api/v1/order") => {
+                    MockHttpResp::json(200, json!({ "isSuccess": true, "data": { "decisionId": "DEC-42" } }))
+                }
+                ("POST", "/api/v1/order/DEC-42/cancel") => {
+                    MockHttpResp::json(200, json!({ "isSuccess": true }))
+                }
+                _ => MockHttpResp::text(404, "not found"),
+            }
+        })
+        .await;
+
+        let mut cfg = BrokerEndpointConfig::default_for(BrokerKind::AgahWeb);
+        cfg.dry_run = false;
+        cfg.web_login_url = Some(base_url.clone());
+        cfg.api_base_url = Some(base_url);
+        let adapter = HttpBrokerAdapter::new(cfg);
+        let acc = Account::new("آگاه".into(), "سهام".into(), BrokerKind::AgahWeb, "u".into(), "p".into());
+
+        // TwoFactorLogin surfaces as OtpRequired
+        let err = adapter.login(&acc, None).await.unwrap_err();
+        assert!(matches!(err, BrokerError::OtpRequired { .. }));
+
+        // Normal OIDC exchange succeeds and yields OMS accessToken
+        two_factor.store(false, std::sync::atomic::Ordering::SeqCst);
+        let sess = adapter.login(&acc, None).await.unwrap();
+        assert_eq!(sess.token, "agah.oms.v2");
+
+        let bp = adapter.fetch_buying_power(&sess).await.unwrap();
+        assert_eq!(bp, 55_000_000);
+
+        let orders = adapter.fetch_active_orders(&sess, &acc).await.unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].order_id, "DEC-42");
+        assert_eq!(orders[0].symbol_isin, "IRO1FOLD0001");
+        assert_eq!(orders[0].quantity, 500);
+
+        adapter.edit_order(&sess, "DEC-42", 4600, 300).await.unwrap();
+        adapter.cancel_order(&sess, "DEC-42").await.unwrap();
+
+        let recorded = log.read().unwrap();
+        assert!(recorded
+            .iter()
+            .any(|(m, p, b)| m == "PUT" && p == "/api/v1/order" && b.contains("\"decisionId\":\"DEC-42\"")));
+        assert!(recorded
+            .iter()
+            .any(|(m, p, b)| m == "POST" && p == "/api/v1/order/DEC-42/cancel" && b.contains("\"creationDate\"")));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mofid_v062_order_wrapper_put_edit_and_delete_cancel() {
+        let log = Arc::new(RwLock::new(Vec::<(String, String, String)>::new()));
+        let log_c = Arc::clone(&log);
+
+        let (base_url, handle) = spawn_mock_server(move |req| {
+            let path = req.path.split('?').next().unwrap_or("").to_string();
+            log_c
+                .write()
+                .unwrap()
+                .push((req.method.clone(), path.clone(), req.body.clone()));
+            match (req.method.as_str(), path.as_str()) {
+                ("POST", "/core/api/v2/order") => {
+                    MockHttpResp::json(200, json!({ "isSuccessful": true, "id": "MOF-99" }))
+                }
+                ("PUT", "/core/api/v2/order") => {
+                    MockHttpResp::json(200, json!({ "isSuccessful": true, "id": "MOF-99" }))
+                }
+                ("DELETE", "/core/api/v2/delete-order") => {
+                    MockHttpResp::json(200, json!({ "isSuccessful": true }))
+                }
+                ("GET", "/easy/api/money") => MockHttpResp::json(
+                    200,
+                    json!({ "buyingPower": 40_000_000, "credits": [{ "amount": 10_000_000 }] }),
+                ),
+                _ => MockHttpResp::text(404, "not found"),
+            }
+        })
+        .await;
+
+        let mut cfg = BrokerEndpointConfig::default_for(BrokerKind::MofidEasyTrader);
+        cfg.dry_run = false;
+        cfg.api_base_url = Some(base_url);
+        let adapter = HttpBrokerAdapter::new(cfg);
+        let acc = Account::new("مفید".into(), "سهام".into(), BrokerKind::MofidEasyTrader, "u".into(), "p".into());
+        let sess = SessionState {
+            account_id: acc.id.clone(),
+            broker: BrokerKind::MofidEasyTrader,
+            token: "mofid.jwt".into(),
+            cookie_header: None,
+            buying_power: 0,
+            bourse_code: None,
+            logged_in_at: Utc::now(),
+            dry_run: false,
+        };
+
+        let order = OrderRequest {
+            symbol_isin: "IRO1FOLD0001".into(),
+            symbol_name: "فولاد".into(),
+            side: OrderSide::Buy,
+            price: 4400,
+            quantity: 200,
+            validity: OrderValidity::Day,
+            use_buying_power: false,
+        };
+        let res = adapter.place_order(&sess, &acc, &order).await.unwrap();
+        assert!(res.success);
+        assert_eq!(res.broker_order_id.as_deref(), Some("MOF-99"));
+
+        assert_eq!(adapter.fetch_buying_power(&sess).await.unwrap(), 50_000_000);
+        adapter.edit_order(&sess, "MOF-99", 4500, 150).await.unwrap();
+        adapter.cancel_order(&sess, "MOF-99").await.unwrap();
+
+        let recorded = log.read().unwrap();
+        assert!(recorded
+            .iter()
+            .any(|(m, p, b)| m == "POST" && p == "/core/api/v2/order" && b.contains("\"order\"")));
+        assert!(recorded
+            .iter()
+            .any(|(m, p, b)| m == "PUT" && p == "/core/api/v2/order" && b.contains("\"modifyOrder\"")));
+        assert!(recorded.iter().any(|(m, p, b)| {
+            m == "DELETE"
+                && p == "/core/api/v2/delete-order"
+                && b.contains("\"orderId\":\"MOF-99\"")
+                && b.contains("\"orderFrom\":34")
+        }));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn farabi_v062_orders_put_edit_and_post_cancel_path() {
+        let log = Arc::new(RwLock::new(Vec::<(String, String, String)>::new()));
+        let log_c = Arc::clone(&log);
+
+        let (base_url, handle) = spawn_mock_server(move |req| {
+            let path = req.path.split('?').next().unwrap_or("").to_string();
+            log_c
+                .write()
+                .unwrap()
+                .push((req.method.clone(), path.clone(), req.body.clone()));
+            match (req.method.as_str(), path.as_str()) {
+                ("POST", "/orders") => MockHttpResp::json(
+                    200,
+                    json!({ "isSuccess": true, "result": { "orderId": "FAR-11" } }),
+                ),
+                ("PUT", "/orders") => MockHttpResp::json(200, json!({ "isSuccess": true })),
+                ("POST", "/orders/cancel") => MockHttpResp::json(200, json!({ "isSuccess": true })),
+                ("GET", "/oms-orders") => MockHttpResp::json(
+                    200,
+                    json!({
+                        "items": [{
+                            "orderId": "FAR-11",
+                            "instrumentIdentification": "IRO1FOLD0001",
+                            "instrumentTitle": "فولاد",
+                            "price": 4300,
+                            "remainingQuantity": 100,
+                            "orderSideId": 1
+                        }],
+                        "totalCount": 1
+                    }),
+                ),
+                _ => MockHttpResp::text(404, "not found"),
+            }
+        })
+        .await;
+
+        let mut cfg = BrokerEndpointConfig::default_for(BrokerKind::FarabiHelium);
+        cfg.dry_run = false;
+        cfg.api_base_url = Some(base_url);
+        let adapter = HttpBrokerAdapter::new(cfg);
+        let acc = Account::new("فارابی".into(), "سهام".into(), BrokerKind::FarabiHelium, "u".into(), "p".into());
+        let sess = SessionState {
+            account_id: acc.id.clone(),
+            broker: BrokerKind::FarabiHelium,
+            token: "far.jwt".into(),
+            cookie_header: None,
+            buying_power: 0,
+            bourse_code: None,
+            logged_in_at: Utc::now(),
+            dry_run: false,
+        };
+
+        let order = OrderRequest {
+            symbol_isin: "IRO1FOLD0001".into(),
+            symbol_name: "فولاد".into(),
+            side: OrderSide::Buy,
+            price: 4300,
+            quantity: 100,
+            validity: OrderValidity::Day,
+            use_buying_power: false,
+        };
+        let placed = adapter.place_order(&sess, &acc, &order).await.unwrap();
+        assert!(placed.success);
+        assert_eq!(placed.broker_order_id.as_deref(), Some("FAR-11"));
+
+        let active = adapter.fetch_active_orders(&sess, &acc).await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].order_id, "FAR-11");
+
+        adapter.edit_order(&sess, "FAR-11", 4350, 90).await.unwrap();
+        adapter.cancel_order(&sess, "FAR-11").await.unwrap();
+
+        let recorded = log.read().unwrap();
+        assert!(recorded
+            .iter()
+            .any(|(m, p, b)| m == "POST" && p == "/orders" && b.contains("\"instrumentIdentification\"")));
+        assert!(recorded.iter().any(|(m, p, _)| m == "PUT" && p == "/orders"));
+        assert!(recorded
+            .iter()
+            .any(|(m, p, b)| m == "POST" && p == "/orders/cancel" && b.contains("\"orderId\":\"FAR-11\"")));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn apply_auth_sets_origin_from_web_login_url() {
+        let seen_origin = Arc::new(RwLock::new(Option::<String>::None));
+        let seen_ref = Arc::new(RwLock::new(Option::<String>::None));
+        let so = Arc::clone(&seen_origin);
+        let sr = Arc::clone(&seen_ref);
+
+        let (base_url, handle) = spawn_mock_server(move |req| {
+            *so.write().unwrap() = req.headers.get("origin").cloned();
+            *sr.write().unwrap() = req.headers.get("referer").cloned();
+            MockHttpResp::json(200, json!({ "buyingPower": 12_345_000 }))
+        })
+        .await;
+
+        let mut cfg = BrokerEndpointConfig::default_for(BrokerKind::MofidEasyTrader);
+        cfg.dry_run = false;
+        cfg.api_base_url = Some(base_url);
+        cfg.web_login_url = Some("https://d.easytrader.ir".into());
+        let adapter = HttpBrokerAdapter::new(cfg);
+        let sess = SessionState {
+            account_id: "acc-1".into(),
+            broker: BrokerKind::MofidEasyTrader,
+            token: "tok-origin".into(),
+            cookie_header: None,
+            buying_power: 0,
+            bourse_code: None,
+            logged_in_at: Utc::now(),
+            dry_run: false,
+        };
+
+        let bp = adapter.fetch_buying_power(&sess).await.unwrap();
+        assert_eq!(bp, 12_345_000);
+        assert_eq!(
+            seen_origin.read().unwrap().as_deref(),
+            Some("https://d.easytrader.ir")
+        );
+        assert_eq!(
+            seen_ref.read().unwrap().as_deref(),
+            Some("https://d.easytrader.ir/")
+        );
 
         handle.abort();
     }

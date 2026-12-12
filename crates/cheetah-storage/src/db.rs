@@ -151,6 +151,10 @@ impl Storage {
         if user_version < 3 {
             Self::migrate_v2_to_v3_live_default(&mut conn)?;
         }
+        let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if user_version < 4 {
+            Self::migrate_v3_to_v4_endpoints(&mut conn)?;
+        }
         Ok(())
     }
 
@@ -401,6 +405,125 @@ impl Storage {
         }
 
         tx.execute_batch("PRAGMA user_version = 3;")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Updates old guessed default hosts/paths for Agah, Mofid, Farabi, and Smart to the
+    /// verified v0.6.2 endpoints while leaving any user-customized paths/URLs and accounts untouched.
+    fn migrate_v3_to_v4_endpoints(conn: &mut Connection) -> Result<(), StorageError> {
+        let tx = conn.transaction()?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT broker_id, config_json FROM broker_configs")?;
+            let mapped =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut items = Vec::new();
+            for item in mapped {
+                items.push(item?);
+            }
+            items
+        };
+
+        for (broker_id, config_json) in rows {
+            let Ok(mut cfg) = serde_json::from_str::<BrokerEndpointConfig>(&config_json) else {
+                continue;
+            };
+            let fresh = BrokerEndpointConfig::default_for(cfg.broker);
+            let mut changed = false;
+
+            if matches!(cfg.broker, BrokerKind::AgahWeb | BrokerKind::AgahOld)
+                || cfg.protocol == BrokerProtocol::AgahAsa
+            {
+                if cfg
+                    .api_base_url
+                    .as_deref()
+                    .is_some_and(|u| Self::normalize_url_key(u) == "https://online.agah.com")
+                    && cfg.api_base_url != fresh.api_base_url
+                {
+                    cfg.api_base_url = fresh.api_base_url.clone();
+                    changed = true;
+                }
+                if cfg.order_path == "/api/v1/Order/Send" {
+                    cfg.order_path = fresh.order_path.clone();
+                    changed = true;
+                }
+                if cfg.orders_path == "/api/v1/Order/OpenOrders" {
+                    cfg.orders_path = fresh.orders_path.clone();
+                    changed = true;
+                }
+                if cfg.edit_order_path == "/api/v1/Order/Edit" {
+                    cfg.edit_order_path = fresh.edit_order_path.clone();
+                    changed = true;
+                }
+                if cfg.cancel_order_path == "/api/v1/Order/Cancel" {
+                    cfg.cancel_order_path = fresh.cancel_order_path.clone();
+                    changed = true;
+                }
+                if cfg.remain_path == "/api/v1/Account/Remain" {
+                    cfg.remain_path = fresh.remain_path.clone();
+                    changed = true;
+                }
+            } else if matches!(cfg.broker, BrokerKind::MofidEasyTrader | BrokerKind::MofidTitan)
+                || cfg.protocol == BrokerProtocol::MofidEasyTrader
+            {
+                if cfg.order_path == "/api/v1/oms/order" {
+                    cfg.order_path = fresh.order_path.clone();
+                    changed = true;
+                }
+                if cfg.orders_path == "/api/v1/oms/orders/open" {
+                    cfg.orders_path = fresh.orders_path.clone();
+                    changed = true;
+                }
+                if cfg.edit_order_path == "/api/v1/oms/order/edit" {
+                    cfg.edit_order_path = fresh.edit_order_path.clone();
+                    changed = true;
+                }
+                if cfg.cancel_order_path == "/api/v1/oms/order/cancel" {
+                    cfg.cancel_order_path = fresh.cancel_order_path.clone();
+                    changed = true;
+                }
+                if cfg.remain_path == "/api/v1/oms/remain" {
+                    cfg.remain_path = fresh.remain_path.clone();
+                    changed = true;
+                }
+            } else if cfg.broker == BrokerKind::FarabiHelium {
+                if cfg.order_path == "/api/v1/order" {
+                    cfg.order_path = fresh.order_path.clone();
+                    changed = true;
+                }
+                if cfg.orders_path == "/api/v1/orders" {
+                    cfg.orders_path = fresh.orders_path.clone();
+                    changed = true;
+                }
+                if cfg.edit_order_path == "/api/v1/order/edit" {
+                    cfg.edit_order_path = fresh.edit_order_path.clone();
+                    changed = true;
+                }
+                if cfg.cancel_order_path == "/api/v1/order/cancel" {
+                    cfg.cancel_order_path = fresh.cancel_order_path.clone();
+                    changed = true;
+                }
+            } else if cfg.broker == BrokerKind::Smart
+                && cfg
+                    .web_login_url
+                    .as_deref()
+                    .is_some_and(|u| Self::normalize_url_key(u) == "https://mobinsb.ir")
+                && cfg.web_login_url != fresh.web_login_url
+            {
+                cfg.web_login_url = fresh.web_login_url.clone();
+                changed = true;
+            }
+
+            if changed {
+                let updated_json = serde_json::to_string(&cfg)?;
+                tx.execute(
+                    "UPDATE broker_configs SET config_json = ?1 WHERE broker_id = ?2",
+                    params![updated_json, broker_id],
+                )?;
+            }
+        }
+
+        tx.execute_batch("PRAGMA user_version = 4;")?;
         tx.commit()?;
         Ok(())
     }
@@ -1035,13 +1158,13 @@ mod tests {
 
         let store = Storage::from_conn_for_test(conn).unwrap();
 
-        // Check PRAGMA user_version == 3
+        // Check PRAGMA user_version == 4
         {
             let guard = store.conn.lock().unwrap();
             let ver: i64 = guard
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver, 3);
+            assert_eq!(ver, 4);
         }
 
         let cfgs = store.get_broker_configs().unwrap();
@@ -1109,7 +1232,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver_after, 3);
+        assert_eq!(ver_after, 4);
     }
 
     #[test]
@@ -1156,7 +1279,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 3);
+        assert_eq!(ver, 4);
 
         let cfgs = initial.get_broker_configs().unwrap();
         let farabi = cfgs
@@ -1235,7 +1358,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 3);
+        assert_eq!(ver, 4);
 
         let cfgs = store.get_broker_configs().unwrap();
         assert!(cfgs.iter().all(|c| !c.dry_run));
@@ -1375,6 +1498,169 @@ mod tests {
         assert_eq!(
             exir.web_login_url.as_deref(),
             Some("https://custom.parsian-exir.ir")
+        );
+    }
+
+    #[test]
+    fn db_v3_to_v4_migrates_guessed_defaults_and_preserves_custom() {
+        let conn = Connection::open_in_memory().unwrap();
+        let store = Storage::from_conn_for_test(conn).unwrap();
+
+        let acc = Account::new(
+            "حساب آگاه".into(),
+            "سهام".into(),
+            BrokerKind::AgahWeb,
+            "0011223344".into(),
+            "AgahPass!".into(),
+        );
+        store.upsert_account(&acc).unwrap();
+        store
+            .save_account_session(&acc.id, "tok-keep", Some("sid=keep"), None)
+            .unwrap();
+
+        {
+            let guard = store.conn.lock().unwrap();
+            let old_agah = r#"{
+                "broker": "agah_web",
+                "protocol": "agah_asa",
+                "base_url": "https://online.agah.com",
+                "web_login_url": "https://online.agah.com",
+                "api_base_url": "https://online.agah.com",
+                "order_path": "/api/v1/Order/Send",
+                "login_path": "/api/v1/auth/login",
+                "orders_path": "/api/v1/Order/OpenOrders",
+                "edit_order_path": "/api/v1/Order/Edit",
+                "cancel_order_path": "/api/v1/Order/Cancel",
+                "remain_path": "/api/v1/Account/Remain",
+                "dry_run": false,
+                "timeout_ms": 5000
+            }"#;
+            let custom_mofid = r#"{
+                "broker": "mofid_easy_trader",
+                "protocol": "mofid_easy_trader",
+                "base_url": "https://custom.mofid.local",
+                "web_login_url": "https://custom.mofid.local",
+                "api_base_url": "https://custom.api.mofid.local",
+                "order_path": "/my/custom/order",
+                "login_path": "/api/v1/auth/login",
+                "orders_path": "/api/v1/oms/orders/open",
+                "edit_order_path": "/api/v1/oms/order/edit",
+                "cancel_order_path": "/my/custom/cancel",
+                "remain_path": "/api/v1/oms/remain",
+                "dry_run": false,
+                "timeout_ms": 5000
+            }"#;
+            let old_farabi = r#"{
+                "broker": "farabi_helium",
+                "protocol": "generic_rest",
+                "base_url": "https://farabixo.irfarabi.com",
+                "web_login_url": "https://farabixo.irfarabi.com",
+                "api_base_url": "https://gateway.farabixo.com/api/v2",
+                "order_path": "/api/v1/order",
+                "login_path": "/api/v1/auth/login",
+                "orders_path": "/api/v1/orders",
+                "edit_order_path": "/api/v1/order/edit",
+                "cancel_order_path": "/api/v1/order/cancel",
+                "remain_path": "/api/v1/remain",
+                "dry_run": false,
+                "timeout_ms": 5000
+            }"#;
+            let old_smart = r#"{
+                "broker": "smart",
+                "protocol": "tadbir_online_plus",
+                "base_url": "https://mobinsb.ir",
+                "web_login_url": "https://mobinsb.ir",
+                "api_base_url": "https://mobinsb.ir",
+                "order_path": "/Web/V1/Order/Post",
+                "login_path": "/Web/V2/Authenticate/Login",
+                "orders_path": "/Web/V1/Order/GetOpenOrders",
+                "edit_order_path": "/Web/V1/Order/Edit",
+                "cancel_order_path": "/Web/V1/Order/Cancel",
+                "remain_path": "/Web/V1/Customer/GetRemain",
+                "dry_run": false,
+                "timeout_ms": 5000
+            }"#;
+            guard
+                .execute(
+                    "INSERT OR REPLACE INTO broker_configs (broker_id, config_json) VALUES ('agah_web', ?1)",
+                    params![old_agah],
+                )
+                .unwrap();
+            guard
+                .execute(
+                    "INSERT OR REPLACE INTO broker_configs (broker_id, config_json) VALUES ('mofid_easy_trader', ?1)",
+                    params![custom_mofid],
+                )
+                .unwrap();
+            guard
+                .execute(
+                    "INSERT OR REPLACE INTO broker_configs (broker_id, config_json) VALUES ('farabi_helium', ?1)",
+                    params![old_farabi],
+                )
+                .unwrap();
+            guard
+                .execute(
+                    "INSERT OR REPLACE INTO broker_configs (broker_id, config_json) VALUES ('smart', ?1)",
+                    params![old_smart],
+                )
+                .unwrap();
+            guard.execute_batch("PRAGMA user_version = 3;").unwrap();
+        }
+
+        store.init_schema().unwrap();
+
+        let ver: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 4);
+
+        let cfgs = store.get_broker_configs().unwrap();
+        let find = |k: BrokerKind| cfgs.iter().find(|c| c.broker == k).unwrap().clone();
+
+        let agah = find(BrokerKind::AgahWeb);
+        assert_eq!(
+            agah.api_base_url.as_deref(),
+            Some("https://tseonlineapi.agah.com")
+        );
+        assert_eq!(agah.order_path, "/api/v1/order");
+        assert_eq!(agah.orders_path, "/api/v1/order/liveDecisions");
+        assert_eq!(agah.edit_order_path, "/api/v1/order");
+        assert_eq!(agah.cancel_order_path, "/api/v1/order/{id}/cancel");
+        assert_eq!(agah.remain_path, "/api/v1/financialaccounts/balances");
+
+        let mofid = find(BrokerKind::MofidEasyTrader);
+        assert_eq!(mofid.base_url, "https://custom.mofid.local");
+        assert_eq!(
+            mofid.api_base_url.as_deref(),
+            Some("https://custom.api.mofid.local")
+        );
+        assert_eq!(mofid.order_path, "/my/custom/order");
+        assert_eq!(mofid.cancel_order_path, "/my/custom/cancel");
+        assert_eq!(mofid.orders_path, "/core/api/order");
+        assert_eq!(mofid.edit_order_path, "/core/api/v2/order");
+        assert_eq!(mofid.remain_path, "/easy/api/money");
+
+        let farabi = find(BrokerKind::FarabiHelium);
+        assert_eq!(farabi.order_path, "/orders");
+        assert_eq!(farabi.orders_path, "/oms-orders");
+        assert_eq!(farabi.edit_order_path, "/orders");
+        assert_eq!(farabi.cancel_order_path, "/orders/cancel");
+
+        let smart = find(BrokerKind::Smart);
+        assert_eq!(
+            smart.web_login_url.as_deref(),
+            Some("https://online.mobinsb.ir")
+        );
+
+        let accounts = store.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].password, "AgahPass!");
+        assert_eq!(
+            store.load_account_session(&acc.id).unwrap().unwrap().0,
+            "tok-keep"
         );
     }
 }
