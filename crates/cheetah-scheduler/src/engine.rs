@@ -163,6 +163,20 @@ impl SchedulerEngine {
                         s.dry_run = s.dry_run || dry_run;
                         s
                     }
+                    None if dry_run => SessionState {
+                        account_id: acc.id.clone(),
+                        broker: acc.broker,
+                        token: format!("dry-token-{}", acc.id),
+                        cookie_header: None,
+                        buying_power: if acc.buying_power > 0 {
+                            acc.buying_power
+                        } else {
+                            250_000_000
+                        },
+                        bourse_code: acc.bourse_code.clone(),
+                        logged_in_at: chrono::Utc::now(),
+                        dry_run: true,
+                    },
                     None => match adapter.login(&acc, None).await {
                         Ok(mut s) => {
                             s.dry_run = s.dry_run || dry_run;

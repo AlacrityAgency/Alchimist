@@ -580,7 +580,7 @@ pub struct ScheduleConfig {
     pub burst_count: u32,
     #[serde(default)]
     pub auto_start_on_allowed: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub dry_run: bool,
 }
 
@@ -622,7 +622,7 @@ impl Default for ScheduleConfig {
             warmup_before_ms: 3500,
             burst_count: 1,
             auto_start_on_allowed: false,
-            dry_run: true,
+            dry_run: false,
         }
     }
 }
@@ -696,6 +696,7 @@ pub struct BrokerEndpointConfig {
     pub otp_path: String,
     #[serde(default = "default_set_cookie_path")]
     pub set_cookie_path: String,
+    #[serde(default)]
     pub dry_run: bool,
     pub timeout_ms: u64,
 }
@@ -787,7 +788,7 @@ impl BrokerEndpointConfig {
             captcha_path: default_captcha_path(),
             otp_path: default_otp_path(),
             set_cookie_path: default_set_cookie_path(),
-            dry_run: true,
+            dry_run: false,
             timeout_ms: 5000,
         }
     }

@@ -61,7 +61,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_all_22_brokers_registered_and_dry_run_order_works() {
-        let reg = BrokerRegistry::with_defaults();
+        let mut dry_configs = Vec::with_capacity(BrokerKind::ALL.len());
+        for kind in BrokerKind::ALL {
+            let mut cfg = BrokerEndpointConfig::default_for(kind);
+            cfg.dry_run = true;
+            dry_configs.push(cfg);
+        }
+        let reg = BrokerRegistry::new(dry_configs);
         assert_eq!(reg.len(), 22);
 
         for kind in BrokerKind::ALL {

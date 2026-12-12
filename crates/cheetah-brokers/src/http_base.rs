@@ -673,7 +673,7 @@ pub struct HttpBrokerAdapter {
 impl HttpBrokerAdapter {
     pub fn new(config: BrokerEndpointConfig) -> Self {
         let timeout = Duration::from_millis(config.timeout_ms.max(1000));
-        let ua = "Alchimist/0.6 (Clean-Room Desktop Client)";
+        let ua = "Alchimist/0.6.1 (Clean-Room Desktop Client)";
         let client = Client::builder()
             .tcp_nodelay(true)
             .pool_max_idle_per_host(32)
@@ -4529,8 +4529,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_empty_password_rejected_even_in_dry_run() {
-        let adapter =
-            HttpBrokerAdapter::new(BrokerEndpointConfig::default_for(BrokerKind::MofidEasyTrader));
+        let mut cfg = BrokerEndpointConfig::default_for(BrokerKind::MofidEasyTrader);
+        cfg.dry_run = true;
+        let adapter = HttpBrokerAdapter::new(cfg);
         let empty_pass = Account::new(
             "تست".into(),
             "عادی".into(),

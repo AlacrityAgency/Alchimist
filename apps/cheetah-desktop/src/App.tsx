@@ -530,7 +530,7 @@ export default function App() {
   const [stopOnAccept, setStopOnAccept] = useState<StopOnAcceptMode>("none");
   const [warmupEnabled, setWarmupEnabled] = useState(false);
   const [warmupBeforeMs, setWarmupBeforeMs] = useState(3500);
-  const [dryRun, setDryRun] = useState(true);
+  const [dryRun, setDryRun] = useState(false);
 
   // Runtime state & NTP
   const [runningSchedule, setRunningSchedule] = useState(false);
@@ -1080,7 +1080,12 @@ export default function App() {
         notify(`خطا در ورود: ${firstHardFail.message}`);
       } else if (okCount > 0) {
         setLoginDiagnostic(null);
-        notify(`ورود: ${okCount} از ${res.length} حساب متصل شد`);
+        const simLogin = res.some((r) => r.success && r.message.includes("شبیه‌ساز"));
+        if (simLogin) {
+          notify("ورود شبیه‌سازی‌شده — برای اتصال واقعی حالت Live را فعال کنید");
+        } else {
+          notify(`ورود واقعی: ${okCount} از ${res.length} حساب متصل شد`);
+        }
       } else if (needCaptcha) {
         notify("لطفاً کد امنیتی (کپچا) را در پنجره بازشده وارد کنید");
       } else if (needOtp) {
@@ -1295,7 +1300,7 @@ export default function App() {
     }
   };
 
-  const handleApplyProfile = (profileId: string) => {
+  const handleApplyProfile = async (profileId: string) => {
     setActiveProfileId(profileId);
     const prof = profiles.find((p) => p.id === profileId);
     if (!prof) return;
@@ -1321,7 +1326,14 @@ export default function App() {
     setWarmupEnabled(s.warmup_enabled);
     setWarmupBeforeMs(s.warmup_before_ms);
     setDryRun(s.dry_run);
-    notify(`پروفایل «${prof.name}» بارگذاری شد`);
+    try {
+      await invoke("set_global_dry_run", { dryRun: s.dry_run });
+      const cfgs = await invoke<BrokerEndpointConfig[]>("get_broker_configs");
+      setBrokerConfigs(cfgs);
+      notify(`پروفایل «${prof.name}» بارگذاری شد`);
+    } catch (e) {
+      notify(`خطا در همگام‌سازی حالت پروفایل: ${String(e)}`);
+    }
   };
 
   const handleSaveProfile = async () => {
@@ -1764,6 +1776,28 @@ export default function App() {
           </div>
         </div>
 
+        {dryRun && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--alchemy-border)] bg-[var(--alchemy-soft)] px-3 py-1.5 text-xs text-[var(--fg)]"
+          >
+            <div className="flex items-center gap-1.5 font-medium text-[var(--alchemy-fg)]">
+              <AlertTriangle size={14} className="shrink-0" />
+              <span>
+                حالت شبیه‌ساز (Dry-Run) فعال است — هیچ ورود یا سفارشی به کارگزاری ارسال نمی‌شود
+              </span>
+            </div>
+            <Button
+              variant="primary"
+              size="sm"
+              className="h-7"
+              onClick={handleToggleGlobalDryRun}
+            >
+              تغییر به حالت واقعی
+            </Button>
+          </div>
+        )}
+
         {browserLoginTarget && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -1965,15 +1999,20 @@ export default function App() {
             <button
               type="button"
               onClick={handleToggleGlobalDryRun}
+              title={
+                dryRun
+                  ? "در حالت شبیه‌ساز (تستی) درخواست واقعی ارسال نمی‌شود؛ برای تغییر کلیک کنید"
+                  : "اتصال و ارسال سفارش مستقیم واقعی به کارگزاری فعال است؛ برای تغییر کلیک کنید"
+              }
               className={cn(
                 "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium cursor-pointer transition-colors",
                 dryRun
                   ? "border-[var(--alchemy-border)] bg-[var(--alchemy-soft)] text-[var(--alchemy-fg)]"
-                  : "border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger-fg)]"
+                  : "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-fg)]"
               )}
             >
               <FlaskConical size={11} />
-              {dryRun ? "شبیه‌ساز (Dry-Run)" : "ارسال واقعی (Live)"}
+              {dryRun ? "حالت شبیه‌ساز (تستی)" : "ارسال واقعی (Live)"}
             </button>
 
             <Button variant="ghost" size="sm" className="h-7" onClick={() => setBrokersModalOpen(true)}>
@@ -2835,7 +2874,7 @@ export default function App() {
 
         <div className="flex items-center gap-2">
           <span className="text-[var(--fg-muted)]">نسخه:</span>
-          <Badge variant="alchemy">0.6.0</Badge>
+          <Badge variant="alchemy">0.6.1</Badge>
         </div>
       </footer>
 

@@ -147,6 +147,10 @@ impl Storage {
         if user_version < 2 {
             Self::migrate_broker_configs_to(&mut conn, 2)?;
         }
+        let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if user_version < 3 {
+            Self::migrate_v2_to_v3_live_default(&mut conn)?;
+        }
         Ok(())
     }
 
@@ -326,6 +330,77 @@ impl Storage {
         }
 
         tx.execute_batch(&format!("PRAGMA user_version = {target_version};"))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Ensures upgrading from earlier versions (where Dry-Run simulator was the default)
+    /// switches persisted broker_configs and profile schedules to real Live mode.
+    fn migrate_v2_to_v3_live_default(conn: &mut Connection) -> Result<(), StorageError> {
+        let tx = conn.transaction()?;
+
+        let broker_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT broker_id, config_json FROM broker_configs")?;
+            let mapped =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut items = Vec::new();
+            for item in mapped {
+                items.push(item?);
+            }
+            items
+        };
+
+        for (broker_id, config_json) in broker_rows {
+            let Ok(mut cfg) = serde_json::from_str::<BrokerEndpointConfig>(&config_json) else {
+                continue;
+            };
+            if cfg.dry_run {
+                cfg.dry_run = false;
+                let updated_json = serde_json::to_string(&cfg)?;
+                tx.execute(
+                    "UPDATE broker_configs SET config_json = ?1 WHERE broker_id = ?2",
+                    params![updated_json, broker_id],
+                )?;
+            }
+        }
+
+        let profile_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, payload_json FROM profiles")?;
+            let mapped =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut items = Vec::new();
+            for item in mapped {
+                items.push(item?);
+            }
+            items
+        };
+
+        for (profile_id, payload_json) in profile_rows {
+            let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&payload_json) else {
+                continue;
+            };
+            let changed = if let Some(sched) =
+                val.get_mut("schedule").and_then(|s| s.as_object_mut())
+            {
+                if sched.get("dry_run").and_then(|d| d.as_bool()) == Some(true) {
+                    sched.insert("dry_run".into(), serde_json::Value::Bool(false));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed {
+                let updated_json = serde_json::to_string(&val)?;
+                tx.execute(
+                    "UPDATE profiles SET payload_json = ?1 WHERE id = ?2",
+                    params![updated_json, profile_id],
+                )?;
+            }
+        }
+
+        tx.execute_batch("PRAGMA user_version = 3;")?;
         tx.commit()?;
         Ok(())
     }
@@ -960,13 +1035,13 @@ mod tests {
 
         let store = Storage::from_conn_for_test(conn).unwrap();
 
-        // Check PRAGMA user_version == 2
+        // Check PRAGMA user_version == 3
         {
             let guard = store.conn.lock().unwrap();
             let ver: i64 = guard
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver, 2);
+            assert_eq!(ver, 3);
         }
 
         let cfgs = store.get_broker_configs().unwrap();
@@ -1034,7 +1109,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver_after, 2);
+        assert_eq!(ver_after, 3);
     }
 
     #[test]
@@ -1081,7 +1156,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 2);
+        assert_eq!(ver, 3);
 
         let cfgs = initial.get_broker_configs().unwrap();
         let farabi = cfgs
@@ -1113,6 +1188,73 @@ mod tests {
         assert_eq!(
             initial.load_account_session(&acc.id).unwrap().unwrap().0,
             "old-tok"
+        );
+    }
+
+    #[test]
+    fn db_v2_to_v3_forces_live_mode_and_preserves_data() {
+        let conn = Connection::open_in_memory().unwrap();
+        let store = Storage::from_conn_for_test(conn).unwrap();
+
+        let acc = Account::new(
+            "حساب تست".into(),
+            "سهام".into(),
+            BrokerKind::MofidEasyTrader,
+            "0011223344".into(),
+            "MySecretPass".into(),
+        );
+        store.upsert_account(&acc).unwrap();
+        store
+            .save_account_session(&acc.id, "tok-live", Some("sid=live"), None)
+            .unwrap();
+
+        {
+            let guard = store.conn.lock().unwrap();
+            let old_mofid = r#"{"broker":"mofid_easy_trader","protocol":"mofid_easy_trader","base_url":"https://custom.mofid.local","order_path":"/api/v1/oms/order","login_path":"/api/v1/auth/login","dry_run":true,"timeout_ms":5000}"#;
+            guard
+                .execute(
+                    "INSERT OR REPLACE INTO broker_configs (broker_id, config_json) VALUES ('mofid_easytrader', ?1)",
+                    params![old_mofid],
+                )
+                .unwrap();
+            let old_profile = r#"{"id":"p-dry","name":"پروفایل ۱","schedule":{"start_time":"08:44:58.000","end_time":"08:45:10.000","dry_run":true},"default_order":null}"#;
+            guard
+                .execute(
+                    "INSERT OR REPLACE INTO profiles (id, name, payload_json) VALUES ('p-dry', 'پروفایل ۱', ?1)",
+                    params![old_profile],
+                )
+                .unwrap();
+            guard.execute_batch("PRAGMA user_version = 2;").unwrap();
+        }
+
+        store.init_schema().unwrap();
+
+        let ver: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 3);
+
+        let cfgs = store.get_broker_configs().unwrap();
+        assert!(cfgs.iter().all(|c| !c.dry_run));
+        let mofid = cfgs
+            .iter()
+            .find(|c| c.broker == BrokerKind::MofidEasyTrader)
+            .unwrap();
+        assert_eq!(mofid.base_url, "https://custom.mofid.local");
+
+        let profs = store.list_profiles().unwrap();
+        let p = profs.iter().find(|p| p.id == "p-dry").unwrap();
+        assert!(!p.schedule.dry_run);
+
+        let accounts = store.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].password, "MySecretPass");
+        assert_eq!(
+            store.load_account_session(&acc.id).unwrap().unwrap().0,
+            "tok-live"
         );
     }
 
